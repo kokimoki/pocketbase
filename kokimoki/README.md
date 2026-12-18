@@ -30,10 +30,12 @@ its flags). The `background` package only uses PocketBase's public API and
 
 ```go
 bg := background.New(app, background.Config{
-    MaxConcurrent: 4,                // <=0 means 4
-    MaxQueued:     0,                // <=0 means no queue; over the cap throws
-    MaxLifetime:   15 * time.Minute, // <=0 means 15 minutes
-    Gate:          nil,              // optional host observer/veto
+    MaxConcurrent:  4,                // <=0 means 4
+    MaxQueued:      0,                // <=0 means no queue; over the cap throws
+    MaxLifetime:    15 * time.Minute, // <=0 means 15 minutes
+    MaxDataBytes:   256 * 1024,       // <=0 means 256 KiB
+    MaxSourceBytes: 256 * 1024,       // <=0 means 256 KiB
+    Gate:           nil,              // optional host observer/veto
 })
 
 jsvm.MustRegister(app, jsvm.Config{
@@ -46,12 +48,21 @@ jsvm.MustRegister(app, jsvm.Config{
 ### JS API
 
 `$background.run(fn, data)` returns at once (it returns nothing). `fn(data)`
-is serialised from its source text and runs on a hook executor runtime on its
-own goroutine, like PocketBase's own hook handlers: it cannot see the calling
-hook's local variables, and `require` must be called inside `fn`. `data` is
-optional; it must survive `JSON.stringify` in the caller (cycles, functions
-and other non-JSON values throw in the caller), and it is parsed in the
-executor before `fn(data)` is called.
+is serialised from its source text (via the runtime's original
+`Function.prototype.toString`, not a tenant-replaceable `toString` property)
+and runs on a hook executor runtime on its own goroutine, like PocketBase's
+own hook handlers: it cannot see the calling hook's local variables, and
+`require` must be called inside `fn`. Functions must be synchronous: async
+functions, generators and a body containing `await` are refused in the caller
+with `$background.run: fn must be a synchronous function (async functions and
+promises are not supported)`, and a call that returns a thenable is logged at
+error level and not awaited. Native and bound functions are refused. `data` is
+optional; it must survive the runtime's original `JSON.stringify` in the caller
+(cycles, functions and other non-JSON values throw in the caller) and its
+serialised size is capped by `MaxDataBytes`; the function source size is capped
+by `MaxSourceBytes`. In the executor the data is parsed in Go (`encoding/json`
+and `Runtime.ToValue`), not through the tenant-replaceable `JSON.parse`, before
+`fn(data)` is called.
 
 At most `MaxConcurrent` calls run at once. When all slots are busy, a call
 waits in a bounded in-memory FIFO queue of up to `MaxQueued` accepted calls and
@@ -71,14 +82,21 @@ throws using the original message:
 $background.run: <N> background calls are already running (the limit for this app)
 ```
 
-`MaxLifetime` bounds a call's running time from when it starts on a runtime (not
-from when it was accepted). A call that runs longer than `MaxLifetime` is
+`MaxLifetime` bounds a single call's running time from when it starts on a
+runtime (not from when it was accepted), including the executor setup, the
+call, and extracting error text; a call that runs longer than `MaxLifetime` is
 interrupted and logged. A JS throw, an interrupt, or a Go panic inside the call
 is recovered inside the executor and logged through the app's logger; nothing is
 retried. `Running()` reports calls on a runtime and `Waiting()` reports calls in
 the queue. The host `Gate` is called when a call is accepted (whether it will
 start or wait), and its `done` is called once when the call ends, including a
 waiting call dropped at shutdown.
+
+`MaxLifetime` bounds one call, not a chain: a background function that
+re-submits itself can keep running new calls and keep the host `Gate` busy; the
+host's `Gate` is what can refuse such a chain. An interrupt does not stop a
+blocking Go binding (`sleep`, `$http.send`): the call's slot is held until the
+native call returns.
 
 Calls are **not durable**: waiting calls are as non-durable as running ones. If
 the app stops, running calls are interrupted and never resumed, and waiting

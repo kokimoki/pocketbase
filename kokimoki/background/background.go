@@ -8,26 +8,42 @@
 // non-durable as running ones: a restart or shutdown drops them (running calls
 // are interrupted, waiting calls are logged and dropped without starting).
 //
-// MaxLifetime bounds the time a call runs on a runtime, measured from when it
-// starts. Gate observes acceptance and completion of both running and waiting
-// calls. Running reports calls on a runtime and Waiting reports queued calls.
+// MaxLifetime bounds the time a single call runs on a runtime, measured from
+// when it starts. It does not bound a chain of calls: a function that
+// re-submits itself can keep a host Gate busy, and the host's Gate is what can
+// refuse such a chain. An interrupt does not stop a blocking Go binding (for
+// example sleep or $http.send): the slot is held until the native call
+// returns.
+//
+// Gate observes acceptance and completion of both running and waiting calls.
+// Running reports calls on a runtime and Waiting reports queued calls.
 package background
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/dop251/goja"
+	"github.com/dop251/goja/ast"
+	"github.com/dop251/goja/parser"
 )
 
 const (
-	defaultMaxConcurrent = 4
-	defaultMaxLifetime   = 15 * time.Minute
+	defaultMaxConcurrent  = 4
+	defaultMaxLifetime    = 15 * time.Minute
+	defaultMaxDataBytes   = 256 * 1024
+	defaultMaxSourceBytes = 256 * 1024
+
+	maxLabelBytes       = 120
+	maxLoggedErrorBytes = 2048
 
 	// scriptName is the name given to compiled background programs so goja
 	// stack traces look like PocketBase's own handler programs.
@@ -35,6 +51,11 @@ const (
 
 	shutdownMessage = "background call interrupted: the app is shutting down"
 	shutdownError   = "the app is shutting down"
+
+	fallbackErrorText = "error text unavailable (the thrown value could not be converted to text)"
+
+	asyncNotSupportedMessage = "$background.run: fn must be a synchronous function (async functions and promises are not supported)"
+	promiseResultMessage     = "background call returned a Promise; its result is ignored and nothing waits for it"
 )
 
 // Config controls the background runtime.
@@ -53,12 +74,40 @@ type Config struct {
 	// negative value means defaultMaxLifetime.
 	MaxLifetime time.Duration
 
+	// MaxDataBytes caps the serialised JSON size of the data argument. Zero or
+	// a negative value means defaultMaxDataBytes (256 KiB).
+	MaxDataBytes int
+
+	// MaxSourceBytes caps the size of the function source text accepted by
+	// $background.run. Zero or a negative value means defaultMaxSourceBytes
+	// (256 KiB).
+	MaxSourceBytes int
+
 	// Gate lets a host observe and veto accepted calls: it is called when a
 	// call is accepted (before it starts or waits) and returns a function to
 	// call when the call ends on any path, or an error to refuse acceptance
 	// (the error message is thrown to the JS caller). It is optional.
 	Gate func() (done func(), err error)
 }
+
+type runtimeIntrinsics struct {
+	functionToString goja.Callable
+	jsonStringify    goja.Callable
+}
+
+// runtimeIntrinsicsProperty is the single hidden property Background installs
+// on a runtime's global object. It is a non-writable, non-enumerable,
+// non-configurable data property holding a frozen object with two
+// non-writable, non-enumerable, non-configurable data properties:
+// "fnToString" (the original Function.prototype.toString) and
+// "jsonStringify" (the original JSON.stringify). The state lives on the
+// runtime itself, so one-off runtimes discarded by the jsvm pool are
+// collected with their intrinsics and no Go-side map retains them.
+const (
+	runtimeIntrinsicsProperty          = "__backgroundRuntime"
+	intrinsicsFunctionToStringProperty = "fnToString"
+	intrinsicsJSONStringifyProperty    = "jsonStringify"
+)
 
 // Background owns the $background API and the lifetime/concurrency state for
 // all runtimes that use it.
@@ -70,12 +119,17 @@ type Background struct {
 	// consistent across Gate calls (b.mu is not held while Gate runs).
 	acceptMu sync.Mutex
 
-	mu         sync.Mutex
-	run        func(call func(vm *goja.Runtime) error) error
-	running    int
-	queue      []*task
-	terminated bool
-	active     map[*activeCall]struct{}
+	mu             sync.Mutex
+	run            func(call func(vm *goja.Runtime) error) error
+	running        int
+	queue          []*task
+	terminated     bool
+	restartPending bool
+	active         map[*activeCall]struct{}
+
+	// afterAttachForTest is an unexported seam used by tests to force an
+	// ordering between attaching a runtime to a call and running on it.
+	afterAttachForTest func()
 }
 
 // New creates a Background and wires its shutdown into the app's terminate
@@ -91,6 +145,12 @@ func New(app core.App, cfg Config) *Background {
 	if cfg.MaxLifetime <= 0 {
 		cfg.MaxLifetime = defaultMaxLifetime
 	}
+	if cfg.MaxDataBytes <= 0 {
+		cfg.MaxDataBytes = defaultMaxDataBytes
+	}
+	if cfg.MaxSourceBytes <= 0 {
+		cfg.MaxSourceBytes = defaultMaxSourceBytes
+	}
 
 	b := &Background{
 		app:    app,
@@ -99,7 +159,13 @@ func New(app core.App, cfg Config) *Background {
 	}
 
 	app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
-		b.shutdown()
+		b.onTerminate(e.IsRestart)
+		return e.Next()
+	})
+	app.OnBootstrap().BindFunc(func(e *core.BootstrapEvent) error {
+		// A failed app.Restart() re-bootstraps the app after the restart
+		// terminate event; accept calls again if the app is still alive.
+		b.rearmAfterRestart()
 		return e.Next()
 	})
 
@@ -108,12 +174,117 @@ func New(app core.App, cfg Config) *Background {
 
 // OnInit installs $background on a JS runtime. Compose it into jsvm.Config.
 func (b *Background) OnInit(vm *goja.Runtime) {
+	// Capture the originals before any tenant code runs and keep them on the
+	// runtime itself (never in a Go-side map that would retain one-off
+	// runtimes).
+	_ = installRuntimeIntrinsics(vm)
+
 	api := vm.NewObject()
 	api.Set("run", func(call goja.FunctionCall) goja.Value {
 		b.runFromJS(vm, call)
 		return goja.Undefined()
 	})
 	vm.Set("$background", api)
+}
+
+// installRuntimeIntrinsics records the runtime's original
+// Function.prototype.toString and JSON.stringify on the runtime's global
+// object as a non-writable, non-configurable, non-enumerable data property
+// whose value is a frozen object with two similarly immutable data properties.
+// Tenant code can read it but cannot replace, delete, redefine or extend it.
+func installRuntimeIntrinsics(vm *goja.Runtime) error {
+	global := vm.GlobalObject()
+	if global == nil {
+		return errors.New("no global object")
+	}
+
+	fnCtor, ok := vm.Get("Function").(*goja.Object)
+	if !ok {
+		return errors.New("Function is not available")
+	}
+	fnProto, ok := fnCtor.Get("prototype").(*goja.Object)
+	if !ok {
+		return errors.New("Function.prototype is not available")
+	}
+	fnToString := fnProto.Get("toString")
+	if _, ok := goja.AssertFunction(fnToString); !ok {
+		return errors.New("Function.prototype.toString is not callable")
+	}
+
+	jsonObj, ok := vm.Get("JSON").(*goja.Object)
+	if !ok {
+		return errors.New("JSON is not available")
+	}
+	jsonStringify := jsonObj.Get("stringify")
+	if _, ok := goja.AssertFunction(jsonStringify); !ok {
+		return errors.New("JSON.stringify is not callable")
+	}
+
+	holder := vm.NewObject()
+	if err := holder.DefineDataProperty(
+		intrinsicsFunctionToStringProperty,
+		fnToString,
+		goja.FLAG_FALSE, // writable
+		goja.FLAG_FALSE, // configurable
+		goja.FLAG_FALSE, // enumerable
+	); err != nil {
+		return err
+	}
+	if err := holder.DefineDataProperty(
+		intrinsicsJSONStringifyProperty,
+		jsonStringify,
+		goja.FLAG_FALSE, // writable
+		goja.FLAG_FALSE, // configurable
+		goja.FLAG_FALSE, // enumerable
+	); err != nil {
+		return err
+	}
+
+	objectCtor, ok := vm.Get("Object").(*goja.Object)
+	if !ok {
+		return errors.New("Object is not available")
+	}
+	freeze, ok := goja.AssertFunction(objectCtor.Get("freeze"))
+	if !ok {
+		return errors.New("Object.freeze is not callable")
+	}
+	if _, err := freeze(goja.Undefined(), holder); err != nil {
+		return err
+	}
+
+	return global.DefineDataProperty(
+		runtimeIntrinsicsProperty,
+		holder,
+		goja.FLAG_FALSE, // writable
+		goja.FLAG_FALSE, // configurable
+		goja.FLAG_FALSE, // enumerable
+	)
+}
+
+func lookupIntrinsics(vm *goja.Runtime) (runtimeIntrinsics, error) {
+	var intr runtimeIntrinsics
+	if vm == nil {
+		return intr, errors.New("runtime intrinsics are not initialized")
+	}
+	global := vm.GlobalObject()
+	if global == nil {
+		return intr, errors.New("runtime intrinsics are not initialized")
+	}
+	holder, ok := global.Get(runtimeIntrinsicsProperty).(*goja.Object)
+	if !ok || holder == nil {
+		return intr, errors.New("runtime intrinsics are not initialized")
+	}
+	fn, ok := goja.AssertFunction(holder.Get(intrinsicsFunctionToStringProperty))
+	if !ok {
+		return intr, errors.New("runtime intrinsics are not initialized")
+	}
+	stringify, ok := goja.AssertFunction(holder.Get(intrinsicsJSONStringifyProperty))
+	if !ok {
+		return intr, errors.New("runtime intrinsics are not initialized")
+	}
+	intr.functionToString = fn
+	intr.jsonStringify = stringify
+	return intr, nil
 }
 
 // OnExecutors receives the executor pool's run function. Compose it into
@@ -152,14 +323,37 @@ func (b *Background) runFromJS(vm *goja.Runtime, call goja.FunctionCall) {
 		throwJS(vm, "$background.run: fn must be a function")
 	}
 
-	// Converting the function value to a string calls Function.prototype.toString,
-	// exactly like upstream's on* bindings do when they receive `callback string`.
-	// The string is compiled now and only run on the executor runtime, so the
-	// function cannot see the caller's locals and must require() its own modules.
-	source := fnArg.String()
-	program, err := goja.Compile(scriptName, "("+source+")", true)
-	if err != nil {
-		throwJS(vm, "$background.run: invalid function source: "+jsErrorText(err))
+	// Take the source from the intrinsic Function.prototype.toString captured
+	// at OnInit, not fnArg.String(): the latter honours an own toString
+	// property owned by tenant code and could inject top-level statements into
+	// the compiled program.
+	source, sourceErr := b.functionSource(vm, fnArg)
+	if sourceErr != nil {
+		throwJS(vm, "$background.run: "+sourceErr.Error())
+	}
+	if len(source) > b.cfg.MaxSourceBytes {
+		throwJS(vm, fmt.Sprintf(
+			"$background.run: function source is too large (%d bytes; limit is %d bytes)",
+			len(source), b.cfg.MaxSourceBytes,
+		))
+	}
+	// Verify the source is exactly one function expression before compiling
+	// it; tenant code cannot smuggle extra statements or an async/generator
+	// function through the source text.
+	wrapped := "(" + source + ")"
+	astProgram, parseErr := parser.ParseFile(nil, scriptName, wrapped, 0)
+	if parseErr != nil {
+		if strings.Contains(source, "[native code]") {
+			throwJS(vm, "$background.run: fn must be a JavaScript function (native and bound functions are not supported)")
+		}
+		throwJS(vm, "$background.run: invalid function source: "+errorText(parseErr))
+	}
+	if validateErr := validateBackgroundFunction(astProgram); validateErr != nil {
+		throwJS(vm, validateErr.Error())
+	}
+	program, compileErr := goja.CompileAST(astProgram, true)
+	if compileErr != nil {
+		throwJS(vm, "$background.run: invalid function source: "+errorText(compileErr))
 	}
 
 	task := &task{
@@ -169,7 +363,7 @@ func (b *Background) runFromJS(vm *goja.Runtime, call goja.FunctionCall) {
 
 	// data is optional; an explicit undefined is the same as omitting it.
 	if len(call.Arguments) > 1 && !goja.IsUndefined(call.Argument(1)) {
-		raw, serErr := serializeData(vm, call.Argument(1))
+		raw, serErr := b.serializeData(vm, call.Argument(1))
 		if serErr != nil {
 			throwJS(vm, serErr.Error())
 		}
@@ -203,7 +397,7 @@ func (b *Background) runFromJS(vm *goja.Runtime, call goja.FunctionCall) {
 	if b.cfg.Gate != nil {
 		done, gateErr := callGate(b.cfg.Gate)
 		if gateErr != nil {
-			throwJS(vm, gateErr.Error())
+			throwJS(vm, errorText(gateErr))
 		}
 		task.gateDone = done
 	}
@@ -238,6 +432,120 @@ func (b *Background) runFromJS(vm *goja.Runtime, call goja.FunctionCall) {
 	throwJS(vm, capacityMessage(running, waiting, maxQueued))
 }
 
+func validateBackgroundFunction(prg *ast.Program) error {
+	if prg == nil || len(prg.Body) != 1 {
+		return errors.New("$background.run: fn must be a function")
+	}
+	stmt, ok := prg.Body[0].(*ast.ExpressionStatement)
+	if !ok {
+		return errors.New("$background.run: fn must be a function")
+	}
+	var node ast.Node
+	var async, generator bool
+	switch fn := stmt.Expression.(type) {
+	case *ast.FunctionLiteral:
+		node = fn
+		async = fn.Async
+		generator = fn.Generator
+	case *ast.ArrowFunctionLiteral:
+		node = fn
+		async = fn.Async
+	default:
+		return errors.New("$background.run: fn must be a function")
+	}
+	if async || generator || containsAwait(node) {
+		return errors.New(asyncNotSupportedMessage)
+	}
+	return nil
+}
+
+// containsAwait walks an AST for await expressions (including inside nested
+// functions and classes) and for-await loops.
+func containsAwait(root ast.Node) bool {
+	seen := map[uintptr]bool{}
+	var walk func(v reflect.Value) bool
+	walk = func(v reflect.Value) bool {
+		if !v.IsValid() {
+			return false
+		}
+		switch v.Kind() {
+		case reflect.Interface:
+			if v.IsNil() {
+				return false
+			}
+			return walk(v.Elem())
+		case reflect.Pointer:
+			if v.IsNil() {
+				return false
+			}
+			if v.CanInterface() {
+				if n, ok := v.Interface().(ast.Node); ok {
+					switch n := n.(type) {
+					case *ast.AwaitExpression:
+						return true
+					case *ast.ForOfStatement:
+						if n.Await {
+							return true
+						}
+					}
+				}
+			}
+			ptr := v.Pointer()
+			if seen[ptr] {
+				return false
+			}
+			seen[ptr] = true
+			return walk(v.Elem())
+		case reflect.Struct:
+			for i := 0; i < v.NumField(); i++ {
+				field := v.Field(i)
+				if !field.CanInterface() {
+					continue
+				}
+				if walk(field) {
+					return true
+				}
+			}
+		case reflect.Slice, reflect.Array:
+			for i := 0; i < v.Len(); i++ {
+				if walk(v.Index(i)) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(reflect.ValueOf(root))
+}
+
+func (b *Background) functionSource(vm *goja.Runtime, fn goja.Value) (string, error) {
+	intr, intrErr := lookupIntrinsics(vm)
+	if intrErr != nil {
+		return "", errors.New("cannot read function source: runtime intrinsics are not initialized")
+	}
+	var result goja.Value
+	var callErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				callErr = errors.New(errorText(r))
+			}
+		}()
+		result, callErr = intr.functionToString(fn)
+	}()
+	if callErr != nil {
+		return "", errors.New("cannot read function source: " + errorText(callErr))
+	}
+	if result == nil || goja.IsUndefined(result) || goja.IsNull(result) {
+		return "", errors.New("cannot read function source: no source text")
+	}
+	source, ok := result.Export().(string)
+	if !ok {
+		return "", errors.New("cannot read function source: source is not a string")
+	}
+	return source, nil
+}
+
 func capacityMessage(running, waiting, maxQueued int) string {
 	if maxQueued == 0 {
 		return fmt.Sprintf("$background.run: %d background calls are already running (the limit for this app)", running)
@@ -246,47 +554,54 @@ func capacityMessage(running, waiting, maxQueued int) string {
 }
 
 func (b *Background) execute(task *task, active *activeCall, run func(func(vm *goja.Runtime) error) error) {
+	// Register finish first so it runs last and cannot be skipped by an
+	// earlier panic. finish itself swallows any panic of its own.
+	defer b.finish(task, active)
 	defer func() {
 		if r := recover(); r != nil {
-			b.logFailure(task.label, fmt.Errorf("panic: %v", r), active)
+			b.logRecovered(task.label, "panic: ", r)
 		}
-		b.finish(task, active)
 	}()
 
 	b.mu.Lock()
 	terminated := b.terminated
 	b.mu.Unlock()
 	if terminated {
-		b.logInterrupted(task.label, shutdownMessage, nil)
+		b.logInterrupted(task.label, shutdownMessage, "")
 		return
 	}
 
 	err := run(func(vm *goja.Runtime) error {
-		if !active.attach(vm) {
-			b.logInterrupted(task.label, shutdownMessage, nil)
-			return nil
-		}
-		defer active.detach()
-
+		// Guarantee that nothing panics out of the callback passed to the
+		// executor pool, where an escaping panic would lose the runtime.
+		defer func() {
+			if r := recover(); r != nil {
+				b.logRecovered(task.label, "panic: ", r)
+			}
+		}()
 		b.executeOnVM(vm, task, active)
 		return nil
 	})
 	if err != nil {
-		b.logFailure(task.label, err, active)
+		b.logFailure(task.label, errorText(err))
 	}
 }
 
-func (b *Background) executeOnVM(vm *goja.Runtime, task *task, active *activeCall) (retErr error) {
+type execOutcome struct {
+	failed   bool
+	panicked bool
+	skipped  bool
+	promise  bool
+	text     string
+}
+
+func (b *Background) executeOnVM(vm *goja.Runtime, task *task, active *activeCall) {
 	var (
 		timerMu      sync.Mutex
 		timerStopped bool
 		timedOut     bool
 		timer        *time.Timer
 	)
-
-	// stopTimer prevents the timer callback from calling vm.Interrupt after we
-	// clear the interrupt, and clears any interrupt that fired while the
-	// program was unwinding (the pooled runtime must come back clean).
 	stopTimer := func() bool {
 		timerMu.Lock()
 		timerStopped = true
@@ -295,45 +610,30 @@ func (b *Background) executeOnVM(vm *goja.Runtime, task *task, active *activeCal
 		if timer != nil {
 			timer.Stop()
 		}
+		// Clear any interrupt still pending from a timeout or shutdown so the
+		// pooled runtime comes back clean.
 		vm.ClearInterrupt()
 		return fired
 	}
-
-	// Recover inside the executor call: a Go panic must not escape into the
-	// jsvm pool, where it would leak the runtime instead of returning it.
+	stopped := false
+	stop := func() bool {
+		if stopped {
+			return false
+		}
+		stopped = true
+		return stopTimer()
+	}
+	// Never leave the timer armed if something unexpected panics before the
+	// normal stop below.
 	defer func() {
-		if r := recover(); r != nil {
-			stopTimer()
-			b.logFailure(task.label, fmt.Errorf("panic: %v", r), active)
-			retErr = nil
+		if !stopped {
+			stop()
 		}
 	}()
 
-	// The runtime may have a pending interrupt from an earlier idle use; the
-	// jsvm tests pin that goja keeps such an interrupt until cleared.
-	vm.ClearInterrupt()
-
-	fnValue, err := vm.RunProgram(task.program)
-	if err != nil {
-		b.logFailure(task.label, err, active)
-		return nil
-	}
-	fn, ok := goja.AssertFunction(fnValue)
-	if !ok {
-		b.logFailure(task.label, errors.New("function value is not callable"), active)
-		return nil
-	}
-
-	var args []goja.Value
-	if task.hasData {
-		parsed, parseErr := parseData(vm, task.dataJSON)
-		if parseErr != nil {
-			b.logFailure(task.label, parseErr, active)
-			return nil
-		}
-		args = append(args, parsed)
-	}
-
+	// Arm the timer before the first touch of the runtime (attach), so all
+	// tenant code -- RunProgram, data conversion, the call, error text
+	// extraction and thenable checks -- runs under MaxLifetime.
 	timer = time.AfterFunc(b.cfg.MaxLifetime, func() {
 		timerMu.Lock()
 		defer timerMu.Unlock()
@@ -344,30 +644,135 @@ func (b *Background) executeOnVM(vm *goja.Runtime, task *task, active *activeCal
 		vm.Interrupt(lifetimeMessage(b.cfg.MaxLifetime))
 	})
 
+	outcome := func() (out execOutcome) {
+		attached := false
+		defer func() {
+			if r := recover(); r != nil {
+				// errorText guards conversion of the recovered value, which
+				// may be a goja.Exception running tenant toString code.
+				out = execOutcome{failed: true, panicked: true, text: errorText(r)}
+			}
+			if attached {
+				active.detach()
+			}
+		}()
+		if !active.attach(vm) {
+			return execOutcome{skipped: true}
+		}
+		attached = true
+
+		// attach clears a pending idle interrupt under the call's mutex. If
+		// the lifetime timer fired before that clear, re-raise it here instead
+		// of losing the timeout.
+		timerMu.Lock()
+		fired := timedOut && !timerStopped
+		timerMu.Unlock()
+		if fired {
+			vm.Interrupt(lifetimeMessage(b.cfg.MaxLifetime))
+		}
+
+		if b.afterAttachForTest != nil {
+			b.afterAttachForTest()
+		}
+
+		return b.callOnVM(vm, task, active)
+	}()
+
+	didTimeout := stop()
+
+	switch {
+	case outcome.skipped:
+		b.logInterrupted(task.label, shutdownMessage, "")
+	case !outcome.failed:
+		if outcome.promise {
+			b.logPromiseResult(task.label)
+		}
+	case outcome.panicked:
+		b.logFailure(task.label, "panic: "+outcome.text)
+	case active.stopReason() != "":
+		b.logInterrupted(task.label, active.stopReason(), outcome.text)
+	case didTimeout:
+		b.logInterrupted(task.label, lifetimeMessage(b.cfg.MaxLifetime), outcome.text)
+	default:
+		b.logFailure(task.label, outcome.text)
+	}
+}
+
+func (b *Background) callOnVM(vm *goja.Runtime, task *task, active *activeCall) execOutcome {
+	fnValue, err := vm.RunProgram(task.program)
+	if err != nil {
+		return execOutcome{failed: true, text: errorText(err)}
+	}
+	fn, ok := goja.AssertFunction(fnValue)
+	if !ok {
+		return execOutcome{failed: true, text: "function value is not callable"}
+	}
+
+	var args []goja.Value
+	if task.hasData {
+		parsed, parseErr := parseData(vm, task.dataJSON)
+		if parseErr != nil {
+			return execOutcome{failed: true, text: errorText(parseErr)}
+		}
+		args = append(args, parsed)
+	}
+
 	// Keep the invocation a plain program run + AssertFunction call. It does
 	// not touch $app or __args (which upstream hook invocation sets and a
 	// platform host's per-call deadline installed in OnInit may watch for), so
 	// a host deadline sees only a compiled function expression and a direct
 	// call with this=undefined and at most the JSON-parsed data argument.
-	_, callErr := fn(goja.Undefined(), args...)
-	didTimeout := stopTimer()
+	result, callErr := fn(goja.Undefined(), args...)
+	if callErr != nil {
+		return execOutcome{failed: true, text: errorText(callErr)}
+	}
 
-	if callErr == nil {
-		return nil
+	// Background calls are synchronous; a returned thenable is abandoned and
+	// reported, not awaited.
+	thenable, checkErr := isThenable(result)
+	if checkErr != "" {
+		return execOutcome{failed: true, text: checkErr}
 	}
-	if reason := active.stopReason(); reason != "" {
-		b.logInterrupted(task.label, reason, callErr)
-		return nil
+	if thenable {
+		return execOutcome{promise: true}
 	}
-	if didTimeout {
-		b.logInterrupted(task.label, lifetimeMessage(b.cfg.MaxLifetime), callErr)
-		return nil
+	return execOutcome{}
+}
+
+func isThenable(result goja.Value) (thenable bool, checkErr string) {
+	if result == nil || goja.IsUndefined(result) || goja.IsNull(result) {
+		return false, ""
 	}
-	b.logFailure(task.label, callErr, active)
-	return nil
+	obj, ok := result.(*goja.Object)
+	if !ok {
+		return false, ""
+	}
+	var thenVal goja.Value
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				thenable = false
+				checkErr = errorText(r)
+			}
+		}()
+		thenVal = obj.Get("then")
+	}()
+	if checkErr != "" {
+		return false, checkErr
+	}
+	if thenVal == nil || goja.IsUndefined(thenVal) || goja.IsNull(thenVal) {
+		return false, ""
+	}
+	if _, ok := goja.AssertFunction(thenVal); ok {
+		return true, ""
+	}
+	return false, ""
 }
 
 func (b *Background) finish(finished *task, active *activeCall) {
+	defer func() { _ = recover() }()
+	defer b.redeemGate(finished)
+
 	var (
 		nextTask   *task
 		nextActive *activeCall
@@ -396,7 +801,6 @@ func (b *Background) finish(finished *task, active *activeCall) {
 	if nextTask != nil {
 		go b.execute(nextTask, nextActive, run)
 	}
-	b.redeemGate(finished)
 }
 
 func (b *Background) redeemGate(task *task) {
@@ -406,11 +810,29 @@ func (b *Background) redeemGate(task *task) {
 	task.gateOnce.Do(func() {
 		defer func() {
 			if r := recover(); r != nil {
-				b.logFailure(task.label, fmt.Errorf("background gate done panic: %v", r), nil)
+				b.logRecovered(task.label, "background gate done panic: ", r)
 			}
 		}()
 		task.gateDone()
 	})
+}
+
+func (b *Background) onTerminate(isRestart bool) {
+	b.shutdown()
+	if isRestart {
+		b.mu.Lock()
+		b.restartPending = true
+		b.mu.Unlock()
+	}
+}
+
+func (b *Background) rearmAfterRestart() {
+	b.mu.Lock()
+	if b.restartPending {
+		b.restartPending = false
+		b.terminated = false
+	}
+	b.mu.Unlock()
 }
 
 func (b *Background) shutdown() {
@@ -463,6 +885,9 @@ func (c *activeCall) attach(vm *goja.Runtime) bool {
 		return false
 	}
 	c.vm = vm
+	// Clear a pending interrupt left on an idle pooled runtime from an
+	// earlier use; a shutdown interrupt cannot slip in here because interrupt
+	// takes the same mutex.
 	vm.ClearInterrupt()
 	return true
 }
@@ -502,60 +927,95 @@ func callGate(gate func() (done func(), err error)) (done func(), err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			done = nil
-			err = fmt.Errorf("background gate panic: %v", r)
+			err = errors.New("background gate panic: " + errorText(r))
 		}
 	}()
 	return gate()
 }
 
-func serializeData(vm *goja.Runtime, value goja.Value) (string, error) {
-	stringify, err := jsonMethod(vm, "stringify")
-	if err != nil {
-		return "", fmt.Errorf("$background.run: data is not JSON-serialisable: %v", err)
+func (b *Background) serializeData(vm *goja.Runtime, value goja.Value) (string, error) {
+	intr, intrErr := lookupIntrinsics(vm)
+	if intrErr != nil {
+		return "", errors.New("$background.run: data is not JSON-serialisable: JSON.stringify is not available")
 	}
-	raw, callErr := stringify(goja.Undefined(), value)
+	// Use the captured original JSON.stringify, not the runtime's current JSON
+	// global, so a tenant replacement cannot run here. The intrinsic itself
+	// legitimately runs tenant toJSON methods and getters, in the caller's
+	// request under the host's hook deadline.
+	var raw goja.Value
+	var callErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				raw = nil
+				callErr = errors.New(errorText(r))
+			}
+		}()
+		raw, callErr = intr.jsonStringify(goja.Undefined(), value)
+	}()
 	if callErr != nil {
-		return "", fmt.Errorf("$background.run: data is not JSON-serialisable: %s", jsErrorText(callErr))
+		return "", fmt.Errorf("$background.run: data is not JSON-serialisable: %s", errorText(callErr))
 	}
-	if goja.IsUndefined(raw) {
+	if raw == nil || goja.IsUndefined(raw) || goja.IsNull(raw) {
 		return "", errors.New("$background.run: data is not JSON-serialisable (JSON.stringify returned undefined)")
 	}
-	return raw.String(), nil
-}
-
-func parseData(vm *goja.Runtime, raw string) (goja.Value, error) {
-	parse, err := jsonMethod(vm, "parse")
-	if err != nil {
-		return nil, fmt.Errorf("background data parse failed: %v", err)
-	}
-	value, callErr := parse(goja.Undefined(), vm.ToValue(raw))
-	if callErr != nil {
-		return nil, fmt.Errorf("background data parse failed: %s", jsErrorText(callErr))
-	}
-	return value, nil
-}
-
-func jsonMethod(vm *goja.Runtime, name string) (goja.Callable, error) {
-	jsonVal := vm.Get("JSON")
-	jsonObj, ok := jsonVal.(*goja.Object)
+	rawStr, ok := raw.Export().(string)
 	if !ok {
-		return nil, errors.New("JSON object is not available")
+		return "", errors.New("$background.run: data is not JSON-serialisable (JSON.stringify returned a non-string)")
 	}
-	method, ok := goja.AssertFunction(jsonObj.Get(name))
-	if !ok {
-		return nil, fmt.Errorf("JSON.%s is not callable", name)
+	if len(rawStr) > b.cfg.MaxDataBytes {
+		return "", fmt.Errorf(
+			"$background.run: data is too large (%d bytes; limit is %d bytes)",
+			len(rawStr), b.cfg.MaxDataBytes,
+		)
 	}
-	return method, nil
+	return rawStr, nil
 }
 
-func jsErrorText(err error) string {
-	var ex *goja.Exception
-	if errors.As(err, &ex) {
-		if v := ex.Value(); v != nil && !goja.IsUndefined(v) {
-			return v.String()
+// parseData parses the serialised data in Go (encoding/json + Runtime.ToValue)
+// rather than calling JSON.parse, which tenant code may have replaced on a
+// pooled runtime.
+func parseData(vm *goja.Runtime, raw string) (value goja.Value, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			value = nil
+			err = errors.New("background data parse failed: " + errorText(r))
 		}
+	}()
+	var decoded any
+	if decodeErr := json.Unmarshal([]byte(raw), &decoded); decodeErr != nil {
+		return nil, fmt.Errorf("background data parse failed: %v", decodeErr)
 	}
-	return err.Error()
+	return vm.ToValue(decoded), nil
+}
+
+// errorText is the single helper for turning an error or recovered panic value
+// into log text. Converting a goja.Exception runs tenant code (the thrown
+// value's toString), so the conversion is guarded: any panic falls back to a
+// constant instead of escaping and crashing the process.
+func errorText(v any) (text string) {
+	text = fallbackErrorText
+	defer func() {
+		if recover() != nil {
+			text = fallbackErrorText
+		}
+	}()
+	switch x := v.(type) {
+	case nil:
+		return "nil"
+	case string:
+		return x
+	case error:
+		var ex *goja.Exception
+		if errors.As(x, &ex) {
+			if val := ex.Value(); val != nil && !goja.IsUndefined(val) {
+				return val.String()
+			}
+		}
+		return x.Error()
+	default:
+		return fmt.Sprint(x)
+	}
 }
 
 func throwJS(vm *goja.Runtime, message string) {
@@ -566,10 +1026,23 @@ func lifetimeMessage(d time.Duration) string {
 	return fmt.Sprintf("background call exceeded maximum lifetime of %s", d)
 }
 
+func truncateBytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	cut := maxBytes
+	for cut > 0 && cut < len(s) && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 // functionLabel returns a cheap identifier for logs: the first line of the
-// function source, collapsed and truncated.
+// function source, collapsed and truncated to maxLabelBytes on a rune boundary.
 func functionLabel(source string) string {
-	const maxLen = 100
 	line := source
 	if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
 		line = line[:idx]
@@ -578,23 +1051,43 @@ func functionLabel(source string) string {
 	if line == "" {
 		return "<anonymous>"
 	}
-	runes := []rune(line)
-	if len(runes) > maxLen {
-		return string(runes[:maxLen]) + "..."
+	if len(line) <= maxLabelBytes {
+		return line
 	}
-	return line
+	const ellipsis = "..."
+	return truncateBytes(line, maxLabelBytes-len(ellipsis)) + ellipsis
 }
 
-func (b *Background) logFailure(label string, err error, call *activeCall) {
-	b.logError("[background] background call failed", label, err)
+func truncateLogText(s string) string {
+	if len(s) <= maxLoggedErrorBytes {
+		return s
+	}
+	const ellipsis = "..."
+	return truncateBytes(s, maxLoggedErrorBytes-len(ellipsis)) + ellipsis
 }
 
-func (b *Background) logInterrupted(label, reason string, err error) {
+func (b *Background) logFailure(label, text string) {
+	b.logError("[background] background call failed", label, text)
+}
+
+func (b *Background) logInterrupted(label, reason, text string) {
 	message := reason
-	if err != nil {
-		message = reason + ": " + jsErrorText(err)
+	if text != "" {
+		message = reason + ": " + text
 	}
-	b.logError("[background] background call interrupted", label, errors.New(message))
+	b.logError("[background] background call interrupted", label, message)
+}
+
+func (b *Background) logRecovered(label, prefix string, r any) {
+	defer func() { _ = recover() }()
+	b.logFailure(label, prefix+errorText(r))
+}
+
+func (b *Background) logPromiseResult(label string) {
+	b.logger().Error(
+		promiseResultMessage,
+		slog.String("fn", label),
+	)
 }
 
 func (b *Background) logDropped(label string) {
@@ -604,11 +1097,11 @@ func (b *Background) logDropped(label string) {
 	)
 }
 
-func (b *Background) logError(msg, label string, err error) {
+func (b *Background) logError(msg, label, text string) {
 	b.logger().Error(
 		msg,
 		slog.String("fn", label),
-		slog.String("error", err.Error()),
+		slog.String("error", truncateLogText(text)),
 	)
 }
 

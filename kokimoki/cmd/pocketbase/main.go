@@ -15,7 +15,9 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/plugins/migratecmd"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/hook"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/osutils"
+	"github.com/dop251/goja"
 	"github.com/kokimoki/pocketbase/kokimoki/background"
+	"github.com/kokimoki/pocketbase/kokimoki/pages"
 )
 
 // version is the kokimoki binary version; set with -ldflags -X main.version=...
@@ -113,14 +115,29 @@ func main() {
 		MaxLifetime:   backgroundMaxLifetime,
 	})
 
+	pagesDir := filepath.Join(app.DataDir(), "../pb_pages")
+	pg, err := pages.New(app, pages.Config{
+		FS:    os.DirFS(pagesDir),
+		Watch: app.IsDev(),
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	// load jsvm (pb_hooks and pb_migrations)
 	jsvm.MustRegister(app, jsvm.Config{
 		MigrationsDir: migrationsDir,
 		HooksDir:      hooksDir,
 		HooksWatch:    hooksWatch,
 		HooksPoolSize: hooksPool,
-		OnInit:        bg.OnInit,
-		OnExecutors:   bg.OnExecutors,
+		OnInit: func(vm *goja.Runtime) {
+			bg.OnInit(vm)
+			pg.OnInit(vm)
+		},
+		OnExecutors: func(run func(call func(vm *goja.Runtime) error) error) {
+			bg.OnExecutors(run)
+			pg.OnExecutors(run)
+		},
 	})
 
 	// migrate command (with js templates)

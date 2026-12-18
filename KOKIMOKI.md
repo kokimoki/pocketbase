@@ -51,7 +51,12 @@ imports the PocketBase module above through a `replace` to `../` and does not
 change upstream's tree. `background` adds `$background.run(fn, data)` on the
 JSVM hook runtimes so a hook can start work on an executor that outlives the
 hook, with a concurrency cap and a maximum lifetime; calls are not durable and
-are interrupted on app shutdown.
+are interrupted on app shutdown. `pages` adds built-in file-based pages from a
+host-supplied `pb_pages` `fs.FS` (ETS/EJS/Markdown templates, layouts, includes,
+`.ts` page code and endpoints, middleware, error/404 pages and static files) on
+the same hook runtimes, synchronous only and without a build step. It refuses
+async functions, Promises and plugin/TSX features with clear errors and keeps
+all file access inside the host-supplied `fs.FS`.
 
 ## Security fixes
 

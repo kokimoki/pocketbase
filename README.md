@@ -15,6 +15,10 @@ lives at <https://ganigeorgiev.com/pocketbase/pocketbase>, and its documentation
 - **Background work.** `$background.run(fn, data)` lets a hook start work that keeps running
   after the hook has answered, with a cap on how many run at once and a maximum lifetime.
   See [`kokimoki/README.md`](kokimoki/README.md).
+- **Built-in pages.** A host-supplied `pb_pages` folder serves ETS/EJS/Markdown pages,
+  layouts, includes, `.ts` page code and endpoints, middleware, error/404 pages and static
+  files on the JSVM hook runtimes, synchronously and without a build step. See
+  [`kokimoki/pages/README.md`](kokimoki/pages/README.md).
 - **Security fixes on older lines.** Upstream patches its newest minor line. We keep the lines
   listed below patched for as long as we run them.
 

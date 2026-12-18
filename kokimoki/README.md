@@ -12,6 +12,9 @@ It is tagged as `kokimoki/vX.Y.Z` (independent of PocketBase's
 
 - `background`: `$background.run(fn, data)` on every JSVM hook runtime, so a
   hook can start work that outlives the request or hook that started it.
+- `pages`: built-in file-based pages from a host-supplied `pb_pages` `fs.FS`
+  (ETS/EJS/Markdown templates, layouts, includes, `.ts` page code/endpoints,
+  middleware, static files and `+error`/`+404`) on the same hook runtimes.
 - `cmd/pocketbase`: a standalone binary mirroring upstream's `examples/base`
   (jsvm, migratecmd, static public dir) with our packages registered and no
   auto-update command.
@@ -119,6 +122,17 @@ cronAdd("requeue-jobs", "* * * * *", () => {
   }
 });
 ```
+
+## `pages` package
+
+`pages.New(app, pages.Config{FS: os.DirFS(pbPagesDir), Watch: app.IsDev()})`
+registers built-in file-based pages on the jsvm hook runtimes through
+`OnInit`/`OnExecutors`, reading only the `fs.FS` the host passes. It is
+synchronous only: templates are parsed and types stripped once at table build,
+compiled `*goja.Program` values are shared across runtimes, and async/plugin/
+TSX features are refused with clear errors; see
+[`pages/README.md`](pages/README.md) and
+[`pages/COMPATIBILITY.md`](pages/COMPATIBILITY.md).
 
 ## Standalone binary
 

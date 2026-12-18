@@ -19,3 +19,16 @@ jobs:
       # (tools/router/unmarshal_request_data_test.go) tags an unexported field on purpose.
       - run: go vet -structtag=false ./...
       - run: go test ./...
+  kokimoki:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: kokimoki
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: kokimoki/go.mod
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: CGO_ENABLED=0 go build ./cmd/pocketbase

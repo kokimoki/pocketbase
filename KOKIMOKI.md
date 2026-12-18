@@ -39,6 +39,16 @@ At a base tag (`-kokimoki.1`) a branch carries no patches.
   runtimes, with the same bindings and `OnInit`, also when an app has no hook files. An extension
   point for packages outside this tree. Proposed upstream: not yet. Since `v0.43.1-kokimoki.2`.
 
+## Our packages
+
+kokimoki's own code lives in the nested module `kokimoki/`
+(`github.com/kokimoki/pocketbase/kokimoki`), tagged `kokimoki/vX.Y.Z`. It
+imports the PocketBase module above through a `replace` to `../` and does not
+change upstream's tree. `background` adds `$background.run(fn, data)` on the
+JSVM hook runtimes so a hook can start work on an executor that outlives the
+hook, with a concurrency cap and a maximum lifetime; calls are not durable and
+are interrupted on app shutdown.
+
 ## Security fixes
 
 Upstream patches its newest minor line. kokimoki's goal is that every line listed above gets

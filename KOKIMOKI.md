@@ -1,20 +1,20 @@
-# kokimoki/pocketbase
+# How this repository is kept
 
-This repository is kokimoki's copy of [PocketBase](https://pocketbase.io). It is upstream's
-source tree plus a small number of patches. It is not a different product, and it is not
-affiliated with or endorsed by the PocketBase project.
+This repository is kokimoki's distribution of [PocketBase](https://pocketbase.io): PocketBase's
+source tree plus our own commits. [README.md](README.md) says what it is for. This file says
+what we change and how.
 
-Upstream lives at `https://ganigeorgiev.com/git/pocketbase/pocketbase`
+PocketBase's own source lives at `https://ganigeorgiev.com/git/pocketbase/pocketbase`
 (module `ganigeorgiev.com/pocketbase/pocketbase`; releases up to v0.40.6 were published as
-`github.com/pocketbase/pocketbase`). PocketBase is MIT licensed; `LICENSE.md` is upstream's and
-stays as it is.
+`github.com/pocketbase/pocketbase`). PocketBase is MIT licensed; `LICENSE.md` is PocketBase's
+and stays as it is.
 
 ## What is here
 
 - One branch per PocketBase minor line that kokimoki runs: `kokimoki/0.43`, `kokimoki/0.40`.
   Each starts at an upstream release tag.
-- On top of the upstream release: this file, a notice in `README.md`, the CI workflow, and
-  patches. Upstream's own release workflow is removed, because it would publish from this
+- On top of the upstream release: this file, our own `README.md`, the CI workflow, and
+  patches. Our packages live on `kokimoki/0.43`. Upstream's own release workflow is removed, because it would publish from this
   repository.
 - Tags are `v<upstream version>-kokimoki.<n>`, for example `v0.43.1-kokimoki.1`. The module path
   is upstream's and is not changed, so a Go module uses a line through a `replace` directive.
@@ -26,10 +26,14 @@ upstream code. A patch is accepted only if it is one of:
 
 - a security fix,
 - a bug fix,
-- a small extension point that code outside the tree needs.
+- a small extension point that code outside the tree needs,
+- a performance improvement that a measurement on our own workload shows and that changes no
+  behaviour.
 
-A patch stays minimal and backward-compatible, and is proposed upstream. When upstream ships its
-own fix, the patch is dropped. Product and hosting logic does not go into this tree.
+A patch stays minimal and backward-compatible, so that taking a new PocketBase release stays a
+small merge. We do not submit patches to the PocketBase project. When PocketBase ships its own
+fix or equivalent, our patch is dropped. Product and hosting logic does not go into
+PocketBase's tree.
 
 At a base tag (`-kokimoki.1`) a branch carries no patches.
 

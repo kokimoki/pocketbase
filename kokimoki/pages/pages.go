@@ -76,8 +76,13 @@ type Pages struct {
 	runMu sync.RWMutex
 	run   func(func(*goja.Runtime) error) error
 
+	// compileCount counts Goja programs compiled by this Pages instance (table
+	// builds and lazy module compiles). Per-instance so concurrent tests and
+	// multiple Pages instances never observe each other's compiles.
+	compileCount atomic.Int64
+
 	lazyMu    sync.Mutex
-	lazyCodes map[string]*compiledCode
+	lazyCodes map[string]*lazyCompileEntry
 
 	watchMu   sync.Mutex
 	watchStop chan struct{}
@@ -99,7 +104,7 @@ func New(app core.App, cfg Config) (*Pages, error) {
 		app:       app,
 		cfg:       cfg,
 		logger:    logger,
-		lazyCodes: map[string]*compiledCode{},
+		lazyCodes: map[string]*lazyCompileEntry{},
 	}
 	if cfg.FS == nil {
 		return p, nil
@@ -161,7 +166,7 @@ func (p *Pages) Reload() error {
 	p.table.Store(table)
 	// Per-runtime caches prune stale entries lazily when each runtime is next used.
 	p.lazyMu.Lock()
-	p.lazyCodes = map[string]*compiledCode{}
+	p.lazyCodes = map[string]*lazyCompileEntry{}
 	p.lazyMu.Unlock()
 	return nil
 }
@@ -509,26 +514,43 @@ func (p *Pages) writeResponse(e *core.RequestEvent, resp *pageResponse) error {
 	return err
 }
 
+// lazyCompileEntry is one in-flight or completed lazy compile. The map lock
+// only guards the map lookup/insertion; once.Do runs the compile outside the
+// lock so different files compile concurrently while concurrent callers for the
+// same file share exactly one compile result (including errors).
+type lazyCompileEntry struct {
+	once sync.Once
+	code *compiledCode
+	err  error
+}
+
 // lazyCompile compiles modules outside the routed precompiled set (e.g.
-// node_modules inside pb_pages) once per content hash.
+// node_modules inside pb_pages) once per file and content hash, however many
+// runtimes ask at the same moment.
 func (p *Pages) lazyCompile(rel string, raw []byte, stripTS bool) (*compiledCode, error) {
 	hash := sha256Hex(raw)
 	key := rel + "|" + hash
 	p.lazyMu.Lock()
-	if c, ok := p.lazyCodes[key]; ok {
-		p.lazyMu.Unlock()
-		return c, nil
+	entry, ok := p.lazyCodes[key]
+	if !ok {
+		entry = &lazyCompileEntry{}
+		p.lazyCodes[key] = entry
 	}
 	p.lazyMu.Unlock()
-	code, err := p.compileCode(rel, string(raw), stripTS)
-	if err != nil {
-		return nil, &pageError{status: 500, message: err.Error(), file: rel}
+
+	entry.once.Do(func() {
+		code, err := p.compileCode(rel, string(raw), stripTS)
+		if err != nil {
+			entry.err = &pageError{status: 500, message: err.Error(), file: rel}
+			return
+		}
+		code.kind = "module"
+		entry.code = code
+	})
+	if entry.err != nil {
+		return nil, entry.err
 	}
-	code.kind = "module"
-	p.lazyMu.Lock()
-	p.lazyCodes[key] = code
-	p.lazyMu.Unlock()
-	return code, nil
+	return entry.code, nil
 }
 
 // keep path import used for future helpers.

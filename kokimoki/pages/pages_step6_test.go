@@ -2,6 +2,7 @@ package pages
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -319,8 +320,12 @@ func TestCompiledProgramCacheOnePerFileAcrossRuntimes(t *testing.T) {
 	if progT == nil || progL == nil || progC == nil {
 		t.Fatal("missing compiled program")
 	}
-	before := compileCount.Load()
-	// Force concurrent requests over two pooled runtimes.
+	before := te.pages.compileCount.Load()
+	if before != 3 {
+		t.Fatalf("build compiled %d programs, want 3 (one per file)", before)
+	}
+	// Force concurrent requests over two pooled runtimes (the overflow pool
+	// creates one-off runtimes for the extra goroutines).
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
@@ -335,12 +340,113 @@ func TestCompiledProgramCacheOnePerFileAcrossRuntimes(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if compileCount.Load() != before {
-		t.Fatalf("programs were recompiled during requests: before=%d after=%d", before, compileCount.Load())
+	after := te.pages.compileCount.Load()
+	if after != before {
+		t.Fatalf("programs were recompiled during requests: before=%d after=%d", before, after)
 	}
 	table2 := te.pages.table.Load()
 	if table2.templates["index.ejs"].program != progT || table2.templates["+layout.ejs"].program != progL || table2.code["e.ts"].program != progC {
 		t.Fatal("compiled programs changed across runtimes")
+	}
+}
+
+// compileGate makes the first two concurrent reads of a path wait for each
+// other, so two runtimes enter lazyCompile for the same module together.
+type compileGate struct {
+	mu      sync.Mutex
+	arrived int
+	release chan struct{}
+}
+
+type compileGateFS struct {
+	fstest.MapFS
+	gates map[string]*compileGate
+}
+
+func (f *compileGateFS) ReadFile(name string) ([]byte, error) {
+	data, err := f.MapFS.ReadFile(name)
+	if err != nil {
+		return nil, err
+	}
+	gate := f.gates[name]
+	if gate == nil {
+		return data, nil
+	}
+	gate.mu.Lock()
+	gate.arrived++
+	ch := gate.release
+	if gate.arrived >= 2 && gate.release != nil {
+		close(gate.release)
+		gate.release = nil
+	}
+	gate.mu.Unlock()
+	if ch != nil {
+		<-ch
+	}
+	return data, nil
+}
+
+func TestCompiledProgramCacheConcurrentLazyCompile(t *testing.T) {
+	t.Parallel()
+	const workers = 16
+	fsys := &compileGateFS{
+		MapFS: mapFS(map[string]string{
+			"+layout.ejs":       `<html><%- slot() %></html>`,
+			"fresh.ejs":         `<% const a = require('a'); const b = require('b'); %><%= a.n + b.n %>`,
+			"node_modules/a.js": `module.exports = { n: 1 }`,
+			"node_modules/b.ts": `const n: number = 2; module.exports = { n }`,
+		}),
+		gates: map[string]*compileGate{
+			"node_modules/a.js": {release: make(chan struct{})},
+			"node_modules/b.ts": {release: make(chan struct{})},
+		},
+	}
+	te := newTestEnvFS(t, fsys, envOptions{pool: 2})
+	// The build compiles only the two routed files; node_modules stay lazy.
+	if got := te.pages.compileCount.Load(); got != 2 {
+		t.Fatalf("build compiled %d programs, want 2 (one per routed file)", got)
+	}
+	before := te.pages.compileCount.Load()
+	var wg sync.WaitGroup
+	errs := make(chan string, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/fresh", nil)
+			rec := httptest.NewRecorder()
+			te.mux.ServeHTTP(rec, req)
+			if rec.Code != 200 || rec.Body.String() != "<html>3</html>" {
+				errs <- fmt.Sprintf("status=%d body=%q", rec.Code, rec.Body.String())
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+	after := te.pages.compileCount.Load()
+	if got := after - before; got != 2 {
+		t.Fatalf("concurrent first requests compiled %d programs, want 2 (one per lazy module file)", got)
+	}
+	// Later requests reuse the same programs without recompiling.
+	res := te.req(t, http.MethodGet, "/fresh", nil, nil)
+	if b := bodyString(t, res); res.StatusCode != 200 || b != "<html>3</html>" {
+		t.Fatalf("repeat request: status=%d body=%q", res.StatusCode, b)
+	}
+	if got := te.pages.compileCount.Load(); got != after {
+		t.Fatalf("programs recompiled after first requests: before=%d after=%d", after, got)
+	}
+	te.pages.lazyMu.Lock()
+	defer te.pages.lazyMu.Unlock()
+	if len(te.pages.lazyCodes) != 2 {
+		t.Fatalf("lazy program cache has %d entries, want 2", len(te.pages.lazyCodes))
+	}
+	for key, entry := range te.pages.lazyCodes {
+		if entry.code == nil || entry.code.program == nil {
+			t.Fatalf("lazy cache entry %q has no compiled program", key)
+		}
 	}
 }
 

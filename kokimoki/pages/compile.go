@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
-	"sync/atomic"
 
 	"github.com/dop251/goja"
 	"github.com/evanw/esbuild/pkg/api"
@@ -40,8 +39,6 @@ func sha256Hex(b []byte) string {
 }
 
 const esTarget = api.ES2022 // goja in go.mod handles ES2022 (optional chaining, nullish, private fields, classes)
-
-var compileCount atomic.Int64
 
 // scanAsync checks a JS/TS snippet for async functions / await. It is a small
 // lexer that skips strings, comments, templates and regex-like literals so a
@@ -285,7 +282,7 @@ func (p *Pages) compileTemplate(rel, src string, stripTS, isMarkdown bool) (*com
 		return tmpl, tmpl.err
 	}
 	tmpl.program = prog
-	compileCount.Add(1)
+	p.compileCount.Add(1)
 	return tmpl, nil
 }
 
@@ -361,7 +358,7 @@ func (p *Pages) compileCode(rel, src string, stripTS bool) (*compiledCode, error
 		return code, code.err
 	}
 	code.program = prog
-	compileCount.Add(1)
+	p.compileCount.Add(1)
 	return code, nil
 }
 

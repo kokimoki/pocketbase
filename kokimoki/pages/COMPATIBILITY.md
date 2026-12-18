@@ -16,7 +16,7 @@ ADR-0031). No PocketOne source code or tests were consulted.
 | `ctx.pb()` JS SDK client | Calling `ctx.pb()` throws `pages: ctx.pb() (the JS SDK client) is not supported on this platform`. `ctx.store` is implemented (not plugin-backed). |
 | Server-sent events / streaming (`ctx.res.sse()`) | Calling it throws `pages: ctx.res.sse() (server-sent events/streaming) is not supported on this platform`; pages are synchronous and responses are buffered (except `ctx.res.file` which streams from the FS). |
 | Datastar plugin (`ctx.datastar`) | `+config.ts` refused; direct access throws `pages: ctx.datastar (Datastar plugin) is not supported on this platform`. |
-| Async / await / Promises (`async` handlers, middleware, modules; `await` in EJS/Markdown; returned thenables; printing a Promise) | Refused with an error containing `pages are synchronous on this platform`. Code/template source is scanned when the table is built (`New`/`Reload` build errors naming file and line; words in strings/comments/property access like `.async` are ignored); returned/printed thenables are refused at request time. |
+| Async / await / Promises (`async` handlers, middleware, modules; `await` in EJS/Markdown; returned thenables; printing a Promise) | Refused with an error containing `pages are synchronous on this platform`. The esbuild output for the app's own files is parsed with goja's parser/AST when the table is built (`New`/`Reload` build errors naming file and source-mapped line; `node_modules` is exempt); returned/printed thenables are refused at request time. Fire-and-forget Promises such as `Promise.resolve().then(...)` that are neither returned nor printed are NOT detected: goja exposes no pending-jobs hook and drains them as microtasks. |
 | `ctx.pagesDir` absolute path | Returns `""` (the package only sees the host's `fs.FS`; there is no reliable path). |
 | Type generation (`types.d.ts`, `tsconfig.json`), `sites`, starter kits, Plugins | Not part of this slice (`+config.ts`/TSX are refused as above). |
 
@@ -53,17 +53,29 @@ from `Authorization`) are implemented.
 6. **Static files named `index`.** Unlike page templates, static filenames are
    never treated as folder index; `docs/index` is served at `/docs/index`.
    Test: `TestStaticFileNamedIndexAndGroupStaticURL`.
-7. **Static files and middleware.** Static files are served directly (GET/HEAD
-   only) and page `+middleware.ts` does not run for them. Non-GET/HEAD static
-   requests fall through to the app. Test: `TestStaticServingAndIgnoredNames`.
+7. **Static files and middleware.** The docs say static files are served as-is
+   and list middleware only before handlers/templates, so static files are served
+   directly (GET/HEAD only) and page `+middleware.ts` does **not** run for them.
+   Non-GET/HEAD static requests fall through to the app. This is loud in README:
+   every served non-private file in `pb_pages` is public whatever middleware
+   exists; a protected download must be a file under `_private/` sent by an
+   endpoint with `ctx.res.file`. Test: `TestStaticServingAndIgnoredNames`,
+   `TestReviewM3StaticBypassesMiddlewareAndPrivateDownloadWay`.
 8. **Page vs `pb_public`.** The docs are silent for a same-path collision; a page
    / endpoint wins over `pb_public` because Pages intercepts matched routes
    before the fallthrough route. Test: `TestPublicFallthroughAndPageWins`.
 9. **`node_modules` and `.well-known`.** `pb_pages/node_modules` is never routed
-   or statically served, but is available to `require`. Everything under a
-   top-level `.well-known/` is served as static, including names with special
-   prefixes. Only top-level `api/` is a startup error; nested `x/api/` is a
-   normal folder. Test: `TestRouteTableBasics`, `TestWellKnownServedAndGroupLayoutMiddleware`.
+   or statically served, but is available to `require`. A top-level
+   `.well-known/` is served as static, but hidden-name rules (`_`, `-`, `+`, `.`)
+   still apply inside it (except the `.well-known` segment itself), and code or
+   template files there are a build error. Static eligibility is one function
+   (`isServableStatic`): code/template extensions are case-insensitive and never
+   static, package metadata/lockfiles/`tsconfig.json` and backups (`*.bak`,
+   `*~`, `*.orig`, `*.swp`) are never served at any level. Any route whose URL
+   after groups is `/api`, `/api/...`, `/_` or `/_/...` is a build error naming
+   the file. Test: `TestRouteTableBasics`,
+   `TestWellKnownServedAndGroupLayoutMiddleware`, `TestReviewL2StaticRulesTable`,
+   `TestReviewL2StaticSourcesNotServed`, `TestReviewL4PocketBaseReservedRoutesBuildError`.
 10. **Framework file rules.** One layout per folder (`.ets` or `.ejs`), one
     middleware per folder (`.ts` or `.js`); duplicates are startup errors;
     `+layout.md` and unknown `+` names/extensions are errors; `+error`/`+404`
@@ -110,24 +122,35 @@ from `Authorization`) are implemented.
     `TestDevModeStillShowsFullDetails`, `TestNonDevInterruptAndPanicHideDetails`.
 16. **`ctx.req.body()`.** Parses JSON, urlencoded and multipart form data; form
     values stay strings, repeated names become arrays, unsupported/empty bodies
-    become `{}`. Body is cached for the request. Test:
-    `TestRoundTripFormAndMultipartFiles`.
+    become `{}`. Body is cached for the request only after a successful parse;
+    malformed bodies throw a 400 `ctx.httpError`-style error (catchable by the
+    handler) and a second call rethrows the same error. Test:
+    `TestRoundTripFormAndMultipartFiles`, `TestReviewL6RequestBodyMalformedJSON`.
 17. **Cookies.** Response non-string cookie values are `JSON.stringify`d and
     percent-encoded (`encodeURIComponent`, RFC 3986 unreserved set); request
     cookie values are percent-decoded; `{json:true}` parses JSON and returns
     `undefined` on absent/invalid JSON. Defaults: `path=/`, `HttpOnly`,
-    `SameSite=Lax`, `Secure` on TLS. `clearCookie` emits value `""`, `MaxAge=-1`
-    and an epoch expiry while keeping requested path/domain. Test:
-    `TestResCookiesAndReqCookies`, `TestResSentAndClearCookie`.
+    `SameSite=Lax`, `Secure` on TLS or when `Config.Scheme` returns `"https"`.
+    `clearCookie` emits value `""`, `MaxAge=-1` and an epoch expiry while keeping
+    requested path/domain. Test: `TestResCookiesAndReqCookies`,
+    `TestResSentAndClearCookie`, `TestReviewM7SchemeBehindProxy`.
 18. **Response status chaining.** `ctx.res.status(code)` sets a default status
     used by a later `res.json/html/text` call without an explicit status
-    argument; a status argument to those methods overrides it. `res.header(name)`
-    returns `""` when absent. Test: `TestCtxResMethods`, `TestResSentAndClearCookie`.
-19. **`ctx.res.file`.** The path is relative to `pb_pages` (not the current file),
-    may not escape the `fs.FS`, and streams only after the runtime is released.
-    Private files inside `pb_pages` are not blocked from explicit `res.file`
-    because the docs only say it sends a file from `pb_pages`; automatic routing
-    never serves them. Test: `TestCtxResMethods`, `TestPathConfinement`.
+    argument; a status argument to those methods overrides it. Statuses must be
+    100-999 (invalid values throw to the caller) and are clamped again before
+    writing. `res.header(name)` returns `""` when absent; a response is sealed and
+    snapshotted when the run returns, so a stale `ctx.res` throws instead of
+    mutating the response. Test: `TestCtxResMethods`, `TestResSentAndClearCookie`,
+    `TestReviewL7StatusRangeValidation`, `TestReviewL15StaleCtxResponseInert`.
+19. **`ctx.res.file`.** The path is relative to `pb_pages` (not the current file)
+    and streams only after the runtime is released. A path containing a `..`
+    segment, NUL, backslash or a leading `/` (absolute) throws; code/template
+    sources (`.ts`, `.js`, `.ets`, `.ejs`, `.md`, `+` files, case-insensitive)
+    are never sent; `_private/` data files remain sendable by explicit path
+    (the documented protected-download pattern). Confinement and symlink
+    handling are delegated to the host's `fs.FS`; pages adds no symlink logic.
+    Test: `TestCtxResMethods`, `TestPathConfinement`,
+    `TestReviewL1ResFileRejectsTraversalAndSource`.
 20. **`ctx.include` vs template `include`.** Template `include` starts at the
     current template's folder; `ctx.include` starts at the route's folder. A
     leading `/` uses `pb_pages/_private/<name>` unless the path contains an
@@ -146,27 +169,47 @@ from `Authorization`) are implemented.
     `pb_pages/node_modules` (package.json `main`, then `.js/.ts/.json` and
     `index.*`), then the VM's global hook `require`. `.ts` is stripped, `.js`
     plain, `.json` parsed. Modules/exports/functions are cached per runtime by
-    content hash (so module state persists across requests on the same pooled
-    runtime, but never leaks across runtimes/globals); node_modules lazy compiles
-    are cached globally by path+content hash. Test:
+    file path + content hash (so identical sources at different paths never
+    share an instance or caller folder; module state persists across requests on
+    the same pooled runtime, but never leaks across runtimes/globals); circular
+    `require` registers the partial `exports` object before evaluating the
+    module (Node semantics); node_modules lazy compiles are cached globally by
+    path+content hash and are exempt from the async AST check. Test:
     `TestRequireAndResolve`, `TestRequireNodeModulesInPages`,
-    `TestCompiledProgramCacheOnePerFileAcrossRuntimes`.
+    `TestCompiledProgramCacheOnePerFileAcrossRuntimes`,
+    `TestReviewH1RuntimeInstanceKeyedByPathAndHash`,
+    `TestReviewL10CircularRequireSeesPartialExports`,
+    `TestReviewM4NodeModulesAsyncAllowed`.
 23. **`ctx.meta`.** `meta(key, value)` sets, `meta(key)` reads (`undefined` when
     unset), and an undocumented `meta()` with no args returns an object of all
-    values (convenience). Front matter fills it before middleware runs. Test:
-    `TestCtxEnvLogMetaStoreApp`, `TestMarkdownFrontMatterYAMLTypes`.
+    values (convenience). Front matter fills it as a default before middleware
+    runs (code/middleware wins), an included Markdown partial's front matter
+    never touches the page's meta, and each request gets its own copy. Test:
+    `TestCtxEnvLogMetaStoreApp`, `TestMarkdownFrontMatterYAMLTypes`,
+    `TestReviewL14FrontMatterPerRequestAndPrecedence`.
 24. **Markdown.** Goldmark with GFM (tables, strikethrough, task lists,
-    autolinks) and raw HTML enabled. Heading ids use the documented slug rule
-    with ASCII digits only; duplicates are not deduplicated. Front matter is
-    recognised only when `---` is the first line and closes with `---`/`...`;
-    YAML scalars/lists/maps are converted to JS values. Relative image
-    destinations are rewritten with `ctx.asset`; links are untouched. Markdown
-    partials apply front matter too (side effect on `ctx.meta`). Test:
-    `TestMarkdownGFMFrontMatterAndLayout`, `TestMarkdownPartialAndPlainJSOnly`,
-    `TestMarkdownFrontMatterYAMLTypes`, `TestMarkdownAutolinkAndCtxHttpErrorPage`.
+    autolinks) and raw HTML from the authored source enabled. Heading ids use the
+    documented slug rule with ASCII digits only; duplicates are not
+    deduplicated. Front matter is recognised only when `---` is the first line
+    and closes with `---`/`...`; YAML scalars/lists/maps are converted once at
+    build to JSON-compatible data and copied per request. `<%= %>` output is
+    HTML-escaped into placeholders and spliced into the HTML after Markdown
+    rendering (never interpreted as Markdown/HTML); `<%- %>` is the raw escape
+    hatch. Dangerous URL schemes (`javascript:`, `vbscript:`, `data:` except
+    `data:image/` for images) are neutralised in links/images rendered by
+    goldmark from the Markdown source (docs promise CommonMark+GFM, not raw
+    passthrough or unsafe URLs). Relative image destinations are rewritten with
+    `ctx.asset`. Markdown partials' front matter does not affect the page meta.
+    Test: `TestMarkdownGFMFrontMatterAndLayout`,
+    `TestMarkdownPartialAndPlainJSOnly`, `TestMarkdownFrontMatterYAMLTypes`,
+    `TestMarkdownAutolinkAndCtxHttpErrorPage`,
+    `TestReviewH2MarkdownEscapedOutputIsNotMarkup`.
 25. **`ctx.store`.** Uses PocketBase's `app.Store()` directly with the given key
-    (unprefixed) so it is the same in-memory store as `$app.store()`. Test:
-    `TestCtxEnvLogMetaStoreApp`.
+    (unprefixed) so it is the same in-memory store as `$app.store()`. Values are
+    stored as a JSON round-trip only (no Go closures/functions are pinned to a
+    runtime); functions and cycles throw a clear `ctx.store` error, and reads
+    return fresh copies. Test: `TestCtxEnvLogMetaStoreApp`,
+    `TestReviewM8StoreJSONOnly`.
 26. **`ctx.auth`.** Read-only accessor returning `e.Auth` populated by
     PocketBase's default `loadAuthToken` middleware from the `Authorization`
     header; cookie auth is OUT. Test: `TestAuthRecordFromAuthorizationHeader`.
@@ -177,26 +220,49 @@ from `Authorization`) are implemented.
     matching `If-None-Match` (including `*` and `W/`) gives 304. Fingerprint URLs
     insert the first 12 hex chars before the extension and serve with
     `Cache-Control: public, max-age=31536000, immutable`; a mismatched old hash
-    is simply not a route (404). Test: `TestStaticServingAndIgnoredNames`,
-    `TestAssetFingerprintAndServing`.
+    is simply not a route (404), and fingerprinted URLs are checked before
+    `[param]` route matching. Small files (<=256 KiB) are served from the exact
+    bytes hashed at build; larger files are hashed/streamed without being kept
+    in memory, and if their size/mtime differ from the table at request time a
+    reload is triggered/awaited (or the request is refused) so length, ETag,
+    fingerprint and body always agree. Test: `TestStaticServingAndIgnoredNames`,
+    `TestAssetFingerprintAndServing`, `TestReviewM1FingerprintBeatsParamRoute`,
+    `TestReviewL5StaticBodyHeadersAlwaysAgree`.
 29. **Reload/watch.** `Reload()` rebuilds in place, returns errors and keeps
-    serving the old table on failure; watcher is polling (200ms) and off unless
-    `Config.Watch` is true; its signature ignores `node_modules`. Stale runtime
-    cache entries are pruned by current content hashes on successful reload.
-    Test: `TestReloadPicksUpAddedChangedRemoved`, `TestWatcherReloads`.
+    serving the old table on failure; watcher polls once a second, compares size
+    and mtime first and only re-hashes changed files (streaming for large files),
+    ignores `node_modules`, and is off unless `Config.Watch` is true. Each table
+    has a generation number; a per-runtime cache from another generation is
+    dropped whole on the runtime's next use, so unchanged files pick up edited
+    required modules. Test: `TestReloadPicksUpAddedChangedRemoved`,
+    `TestWatcherReloads`, `TestReviewM2EditedRequiredModulePickedUp`.
 30. **Router order.** Pages binds a root router middleware on `OnServe` (default
     priority), after PocketBase's built-in root middlewares and before route
-    actions; it skips `/api` and `/_`, matches pages before `pb_public`/PocketBase
-    routes, and otherwise calls `Next()`. `/api/health` is unaffected and a
-    `pb_public` file is served when no page matches. Test:
+    actions; it skips `/api` and `/_`, checks fingerprinted assets before route
+    matching, matches pages before `pb_public`/PocketBase routes, and otherwise
+    calls `Next()`. `/api/health` is unaffected and a `pb_public` file is served
+    when no page matches. When executors are not ready, `+404` returns the
+    original fallthrough result instead of calling `Next()` a second time. A
+    static `+404` with no root middleware/layout needs no runtime; with docs
+    requiring root middleware on 404, middleware still runs first and a static
+    `+404` body is cached rather than re-rendered; a failing `+404` logs once at
+    error level and falls back to the plain 404. Test:
     `TestPublicFallthroughAndPageWins`, `TestNoPagesBehavesAsBefore`,
-    `TestCustomErrorAnd404Pages`.
+    `TestCustomErrorAnd404Pages`, `TestReviewL11RunNotFoundDoesNotCallNextTwice`,
+    `TestReviewL12Failing404TemplateLoggedOnce`,
+    `TestReviewL17Static404CachedAndMiddlewareKept`.
 31. **Program/export cache.** Every template and code file is compiled once into
-    a shared `*goja.Program` during table build; instantiated
-    functions/exports are cached per runtime keyed by content hash in a weakly
-    keyed Go map, pruned on reload. No globals are added. Test:
+    a shared `*goja.Program` during table build; instantiated functions/exports
+    are cached per runtime keyed by file path + content hash on
+    `globalThis.__pagesRuntimeCache`, a non-enumerable, non-writable,
+    non-configurable data property holding a Go-backed object readable by tenant
+    JS. It exposes nothing but that runtime's own module/template instances (plus
+    existing hook globals), belongs to the runtime so one-off runtimes are
+    collected with it, and is dropped whole when the table generation changes.
+    No enumerable globals are added. Test:
     `TestCompiledProgramCacheOnePerFileAcrossRuntimes`,
-    `TestRuntimeHygieneNoNewGlobals`, `TestConcurrencyOverflowRuntimes`.
+    `TestRuntimeHygieneNoNewGlobals`, `TestConcurrencyOverflowRuntimes`,
+    `TestReviewH1RuntimeInstanceKeyedByPathAndHash`.
 32. **Non-dev error sanitization and logging.** Outside dev mode no error path
     leaks file names, line numbers, source excerpts, stack traces or internal
     messages to the HTTP response; handlers, templates, interrupts, panics,
@@ -209,11 +275,57 @@ from `Authorization`) are implemented.
 
 33. **Build errors are collected and returned at once.** `New` returns a
     `*BuildError` (exported `Problems []error`, newline-joined `Error()`,
-    `Unwrap() []error`) for every problem found while building the table: `api/`
-    folder, conflicts, OUT features, template/TypeScript syntax errors and
-    async detected at compile time. Every problem names its file and line (folders
-    use `line 1`). `Reload` keeps serving the previous table and logs the joined
-    error at error level. Request-time evaluation only sees runtime errors. Test:
+    `Unwrap() []error`) for every problem found while building the table: routes
+    under reserved `/api`/`/_`, conflicts, OUT features, template/TypeScript
+    syntax errors, malformed `<script server>` blocks, and async detected from
+    the esbuild output AST at compile time. Every problem names its file and
+    line (folders use `line 1`). `Reload` keeps serving the previous table and
+    logs the joined error at error level. Request-time evaluation only sees
+    runtime errors. Test:
     `TestBuildErrorCollectsAllProblemsWithFileAndLine`,
     `TestReloadBuildErrorKeepsOldTableAndLogs`, `TestAsyncCompileTimeRefused`,
     `TestTemplateErrorNamesFileAndLine`, `TestOutFeaturesRefused`.
+
+
+## Review-fix decisions (kokimoki issue 246 review)
+
+34. **Panic safety.** One top-level recover wraps everything inside the function
+    passed to the jsvm `run` callback, so no panic can escape and leave the
+    pooled runtime permanently `busy`. Thrown values are read through protected
+    `goja.Runtime.Try` calls (getters on tenant error objects never run
+    unprotected), and `+error` rendering has its own recover/fallback. Test:
+    `TestReviewM5ErrorRenderPanicDoesNotLosePooledRuntime`.
+35. **Server script blocks.** `<script server ...>` matching is
+    case-insensitive on original bytes, accepts attributes up to `>` (and the
+    legacy `<script server<%- '>' %>` spelling), never emits the block, and a
+    malformed/unclosed block is a build error naming file and line. Test:
+    `TestReviewH3ServerScriptsAttributesAndUnicode`.
+36. **Template literals.** Literal text is encoded with a JavaScript-compatible
+    JSON string encoder (escaping `<`, `>`, `&`, U+2028 and U+2029 as well as
+    control characters), not `strconv.Quote`. Test:
+    `TestReviewL8TemplateLiteralJavaScriptRoundTrip`.
+37. **Execution deadline (`Config.Timeout`).** When `AroundRun` is nil,
+    `Timeout` (0 = none) and request-context cancellation interrupt the goja
+    runtime; the interrupt is cleared and the watcher goroutine synchronised
+    before the runtime is reused. When `AroundRun` is supplied, the host owns
+    the deadline and `Timeout` is ignored. `cmd/pocketbase` defaults to 5 minutes
+    via `--pagesTimeout`. `Config.Scheme` optionally supplies the external URL
+    scheme behind a TLS proxy (`"https"` makes default cookies `Secure` and
+    `origin`/`href` https). Tests:
+    `TestReviewM6TimeoutInterruptsAndRuntimeClean`,
+    `TestReviewM6ClientDisconnectInterruptsAndRuntimeClean`,
+    `TestReviewM6TimeoutIgnoredWhenAroundRunProvided`,
+    `TestReviewM7SchemeBehindProxy`.
+38. **Endpoint method check before load; params pointer.** Endpoints answer 405
+    with `Allow` before running `load`. `ctx.params` is a pointer to the same
+    goja object everywhere (`ctx.params === params`, WeakMap/identity/freeze
+    checks). Tests: `TestReviewL9EndpointChecksMethodBeforeLoad`,
+    `TestReviewL13ParamsObjectIdentity`.
+39. **Synchronous-only limits.** Compile-time AST checking applies to app files
+    only (`node_modules` exempt); runtime refuses thenables returned from
+    `load`, handlers, middleware or `next()` and values printed by templates.
+    Fire-and-forget Promises consumed inside synchronous code
+    (`Promise.resolve().then(...)`, ignored library Promises) are not detected
+    because goja exposes no pending-jobs hook and pages does not patch
+    `Promise.prototype.then`. Tests: `TestReviewM4ASTAsyncDetectionAndFalseRefusals`,
+    `TestReviewM4NodeModulesAsyncAllowed`, `TestAsyncRuntimeRefused`.

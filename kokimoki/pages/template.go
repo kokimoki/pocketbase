@@ -1,6 +1,8 @@
 package pages
 
 import (
+	"bytes"
+	"encoding/json"
 	"strconv"
 	"strings"
 )
@@ -22,39 +24,49 @@ type templatePart struct {
 }
 
 // normalizeServerScripts rewrites <script server ...> code </script> blocks
-// into <% code %> while preserving source line numbers.
-func normalizeServerScripts(src string) string {
-	if !strings.Contains(src, "<script") {
-		return src
+// into <% code %> while preserving source line numbers. Matching is
+// case-insensitive on the original bytes so offsets always refer to src.
+func normalizeServerScripts(src string) (string, error) {
+	if !strings.Contains(strings.ToLower(src), "<script") {
+		return src, nil
 	}
-	lower := strings.ToLower(src)
 	var repls [][3]int // start, end, mode (0 open, 1 close)
 	pos := 0
 	for {
-		idx := strings.Index(lower[pos:], "<script")
+		idx := indexFold(src, "<script", pos)
 		if idx < 0 {
 			break
 		}
-		start := pos + idx
+		start := idx
+		line := 1 + strings.Count(src[:start], "\n")
 		j := start + len("<script")
-		// must be followed by whitespace
-		if j < len(src) && !isSpace(src[j]) {
+		// must be followed by whitespace or '>'
+		if j < len(src) && !isSpace(src[j]) && src[j] != '>' {
 			pos = j
 			continue
 		}
 		for j < len(src) && isSpace(src[j]) {
 			j++
 		}
-		if !strings.HasPrefix(lower[j:], "server") {
+		if j >= len(src) || !hasPrefixFold(src[j:], "server") {
 			pos = j
 			continue
 		}
-		j += len("server")
+		k := j + len("server")
+		if k < len(src) && !isSpace(src[k]) && src[k] != '>' && src[k] != '<' {
+			// e.g. <script serverless>
+			pos = k
+			continue
+		}
+		j = k
 		for j < len(src) && isSpace(src[j]) {
 			j++
+		}
+		if j >= len(src) {
+			return "", &templateSyntaxError{line: line, msg: "unterminated <script server> block"}
 		}
 		headerEnd := -1
-		if j < len(src) && src[j] == '>' {
+		if src[j] == '>' {
 			headerEnd = j + 1
 		} else if strings.HasPrefix(src[j:], "<%-") || strings.HasPrefix(src[j:], "<%=") {
 			cl := strings.Index(src[j:], "%>")
@@ -63,21 +75,38 @@ func normalizeServerScripts(src string) string {
 			}
 		}
 		if headerEnd < 0 {
-			pos = j
-			continue
+			// Attributes up to '>'.
+			q := byte(0)
+			t := j
+			for t < len(src) {
+				c := src[t]
+				if q != 0 {
+					if c == q {
+						q = 0
+					}
+				} else if c == '"' || c == '\'' {
+					q = c
+				} else if c == '>' {
+					headerEnd = t + 1
+					break
+				}
+				t++
+			}
 		}
-		closeIdx := strings.Index(lower[headerEnd:], "</script>")
+		if headerEnd < 0 {
+			return "", &templateSyntaxError{line: line, msg: "unterminated <script server> tag"}
+		}
+		closeIdx := indexFold(src, "</script>", headerEnd)
 		if closeIdx < 0 {
-			pos = headerEnd
-			continue
+			return "", &templateSyntaxError{line: line, msg: "unterminated <script server> block (missing </script>)"}
 		}
-		closeStart := headerEnd + closeIdx
+		closeStart := closeIdx
 		closeEnd := closeStart + len("</script>")
 		repls = append(repls, [3]int{start, headerEnd, 0}, [3]int{closeStart, closeEnd, 1})
 		pos = closeEnd
 	}
 	if len(repls) == 0 {
-		return src
+		return src, nil
 	}
 	b := []byte(src)
 	for i := len(repls) - 1; i >= 0; i-- {
@@ -99,13 +128,47 @@ func normalizeServerScripts(src string) string {
 					b[k] = ' '
 				}
 			}
-			b[r[0]] = '%'
-			if r[0]+1 < r[1] {
-				b[r[0]+1] = '>'
+			if r[1]-2 >= r[0] {
+				b[r[1]-2] = '%'
+				b[r[1]-1] = '>'
 			}
 		}
 	}
-	return string(b)
+	return string(b), nil
+}
+
+func hasPrefixFold(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		a, b := s[i], prefix[i]
+		if a >= 'A' && a <= 'Z' {
+			a += 'a' - 'A'
+		}
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if a != b {
+			return false
+		}
+	}
+	return true
+}
+
+func indexFold(s, sub string, from int) int {
+	if from < 0 {
+		from = 0
+	}
+	if len(sub) == 0 {
+		return from
+	}
+	for i := from; i+len(sub) <= len(s); i++ {
+		if hasPrefixFold(s[i:], sub) {
+			return i
+		}
+	}
+	return -1
 }
 
 func isSpace(c byte) bool {
@@ -113,7 +176,10 @@ func isSpace(c byte) bool {
 }
 
 func parseTemplate(raw string) ([]templatePart, error) {
-	src := normalizeServerScripts(raw)
+	src, nerr := normalizeServerScripts(raw)
+	if nerr != nil {
+		return nil, nerr
+	}
 	var parts []templatePart
 	line := 1
 	litStart := 0
@@ -262,6 +328,23 @@ func (b *lineMapBuilder) addLine(text string, srcLine int) {
 	_ = text
 }
 
+// jsStringLiteral encodes s as a JavaScript string literal using JSON
+// encoding (escaping HTML-significant characters and line separators).
+func jsStringLiteral(s string) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(true)
+	if err := enc.Encode(s); err != nil {
+		// Fall back to a conservative quoted encoding; json.Encoder.Encode on a
+		// string cannot fail.
+		return `""`
+	}
+	out := strings.TrimSuffix(buf.String(), "\n")
+	out = strings.ReplaceAll(out, "\u2028", `\u2028`)
+	out = strings.ReplaceAll(out, "\u2029", `\u2029`)
+	return out
+}
+
 func generateTemplate(parts []templatePart) (string, []int) {
 	var out strings.Builder
 	var mapLines []int
@@ -282,7 +365,7 @@ func generateTemplate(parts []templatePart) (string, []int) {
 	for _, part := range parts {
 		switch part.kind {
 		case partLiteral:
-			addLine("__emit("+strconv.Quote(part.text)+");", part.line)
+			addLine("__emit("+jsStringLiteral(part.text)+");", part.line)
 		case partComment:
 			// nothing
 		case partCode:

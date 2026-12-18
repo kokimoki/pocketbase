@@ -4,9 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/dop251/goja"
+	"github.com/dop251/goja/ast"
+	"github.com/dop251/goja/file"
+	"github.com/dop251/goja/parser"
 	"github.com/evanw/esbuild/pkg/api"
 	"github.com/go-sourcemap/sourcemap"
 )
@@ -21,6 +25,8 @@ type compiledTemplate struct {
 	remap       []int // cached runtime output line -> template line
 	err         error
 	frontMatter map[string]any
+	static      bool
+	staticOut   string
 }
 
 type compiledCode struct {
@@ -40,169 +46,129 @@ func sha256Hex(b []byte) string {
 
 const esTarget = api.ES2022 // goja in go.mod handles ES2022 (optional chaining, nullish, private fields, classes)
 
-// scanAsync checks a JS/TS snippet for async functions / await. It is a small
-// lexer that skips strings, comments, templates and regex-like literals so a
-// word in a string does not trigger the refusal.
-func scanAsync(src string, baseLine int) (int, error) {
-	i := 0
-	line := baseLine
-	prev := ""
-	n := len(src)
+type asyncFinding struct {
+	idx file.Idx
+	msg string
+}
 
-	isIdentStart := func(c byte) bool {
-		return c == '_' || c == '$' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+// findAsyncInProgram walks the goja parser AST (esbuild output) for async
+// functions/arrows/methods/async generators, await expressions and for-await.
+func findAsyncInProgram(prog *ast.Program, fset *file.FileSet) (int, int, string, bool) {
+	if prog == nil || fset == nil {
+		return 0, 0, "", false
 	}
-	isIdentPart := func(c byte) bool {
-		return isIdentStart(c) || (c >= '0' && c <= '9')
+	var best asyncFinding
+	found := false
+	visited := map[uintptr]bool{}
+	var visit func(v reflect.Value)
+	record := func(idx file.Idx, msg string) {
+		if !found || idx < best.idx {
+			best = asyncFinding{idx: idx, msg: msg}
+			found = true
+		}
 	}
-
-	for i < n {
-		c := src[i]
-		if c == '\n' {
-			line++
-			i++
-			continue
+	visit = func(v reflect.Value) {
+		if !v.IsValid() {
+			return
 		}
-		if c == ' ' || c == '\t' || c == '\r' {
-			i++
-			continue
-		}
-		// comments
-		if c == '/' && i+1 < n && src[i+1] == '/' {
-			i += 2
-			for i < n && src[i] != '\n' {
-				i++
+		switch v.Kind() {
+		case reflect.Interface:
+			if !v.IsNil() {
+				visit(v.Elem())
 			}
-			continue
-		}
-		if c == '/' && i+1 < n && src[i+1] == '*' {
-			i += 2
-			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
-				if src[i] == '\n' {
-					line++
-				}
-				i++
+		case reflect.Ptr:
+			if v.IsNil() {
+				return
 			}
-			if i+1 < n {
-				i += 2
+			ptr := v.Pointer()
+			if visited[ptr] {
+				return
 			}
-			continue
-		}
-		// strings
-		if c == '\'' || c == '"' {
-			q := c
-			i++
-			for i < n {
-				if src[i] == '\\' {
-					i += 2
-					continue
-				}
-				if src[i] == '\n' {
-					line++
-				}
-				if src[i] == q {
-					i++
-					break
-				}
-				i++
-			}
-			prev = "str"
-			continue
-		}
-		// template literals (including ${} expressions approximately)
-		if c == '`' {
-			i++
-			depth := 0
-			for i < n {
-				if src[i] == '\\' {
-					i += 2
-					continue
-				}
-				if src[i] == '\n' {
-					line++
-				}
-				if depth == 0 && src[i] == '`' {
-					i++
-					break
-				}
-				if src[i] == '$' && i+1 < n && src[i+1] == '{' {
-					depth++
-					i += 2
-					continue
-				}
-				if depth > 0 && src[i] == '}' {
-					depth--
-				}
-				i++
-			}
-			prev = "str"
-			continue
-		}
-		// regex literal heuristic
-		if c == '/' && i+1 < n && src[i+1] != '/' && src[i+1] != '*' &&
-			(prev == "" || strings.Contains("(,=:[!&|?{};+-*%<>~^", string(prev)) || prev == "return" || prev == "case" || prev == "=>") {
-			i++
-			inClass := false
-			for i < n {
-				if src[i] == '\\' {
-					i += 2
-					continue
-				}
-				if src[i] == '[' {
-					inClass = true
-				} else if src[i] == ']' {
-					inClass = false
-				} else if src[i] == '/' && !inClass {
-					i++
-					for i < n && isIdentPart(src[i]) {
-						i++
+			visited[ptr] = true
+			if v.CanInterface() {
+				switch n := v.Interface().(type) {
+				case *ast.AwaitExpression:
+					record(n.Await, "pages are synchronous on this platform: `await` is not supported")
+				case *ast.FunctionLiteral:
+					if n.Async {
+						idx := n.Function
+						if idx <= 0 {
+							idx = n.Idx0()
+						}
+						record(idx, "pages are synchronous on this platform: `async` functions are not supported")
 					}
-					break
-				} else if src[i] == '\n' {
-					break
+				case *ast.ArrowFunctionLiteral:
+					if n.Async {
+						record(n.Start, "pages are synchronous on this platform: `async` functions are not supported")
+					}
+				case *ast.ForOfStatement:
+					if n.Await {
+						record(n.For, "pages are synchronous on this platform: `for await` is not supported")
+					}
 				}
-				i++
 			}
-			prev = "re"
-			continue
+			visit(v.Elem())
+		case reflect.Struct:
+			for i := 0; i < v.NumField(); i++ {
+				f := v.Field(i)
+				if f.CanInterface() {
+					visit(f)
+				}
+			}
+		case reflect.Slice, reflect.Array:
+			for i := 0; i < v.Len(); i++ {
+				visit(v.Index(i))
+			}
 		}
-		if isIdentStart(c) {
-			start := i
-			for i < n && isIdentPart(src[i]) {
-				i++
-			}
-			word := src[start:i]
-			if word == "await" && prev != "." {
-				return line, fmt.Errorf("pages are synchronous on this platform: `await` is not supported")
-			}
-			if word == "async" && prev != "." {
-				// find next non-space character
-				j := i
-				for j < n && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\n') {
-					j++
-				}
-				next := byte(0)
-				if j < n {
-					next = src[j]
-				}
-				// allow object property `async: ...` and property access (handled above)
-				if next != ':' && next != ',' && next != '}' {
-					return line, fmt.Errorf("pages are synchronous on this platform: `async` functions are not supported")
-				}
-			}
-			prev = word
-			continue
-		}
-		// multi-char arrow for regex heuristic
-		if c == '=' && i+1 < n && src[i+1] == '>' {
-			prev = "=>"
-			i += 2
-			continue
-		}
-		prev = string(c)
-		i++
 	}
-	return line, nil
+	visit(reflect.ValueOf(prog.Body))
+	if !found {
+		return 0, 0, "", false
+	}
+	pos := fset.Position(best.idx)
+	return pos.Line, pos.Column, best.msg, true
+}
+
+func mapCompiledLine(consumer *sourcemap.Consumer, line, col int, lineMap []int) int {
+	in := line
+	if consumer != nil && line > 0 {
+		c := col - 1
+		if c < 0 {
+			c = 0
+		}
+		if _, _, l, _, ok := consumer.Source(line, c); ok {
+			in = l
+		}
+	}
+	if lineMap != nil {
+		return mapInputLine(lineMap, in)
+	}
+	if in < 1 {
+		in = 1
+	}
+	return in
+}
+
+// checkAsyncProgram parses the esbuild output with goja's parser and reports
+// the first async/await construct with its source-mapped line.
+func checkAsyncProgram(rel, output string, consumer *sourcemap.Consumer, lineMap []int) (int, error) {
+	var fset file.FileSet
+	prog, err := parser.ParseFile(&fset, rel, output, 0)
+	if err != nil {
+		// A syntax error will be reported by goja.Compile below.
+		return 0, nil
+	}
+	line, col, msg, found := findAsyncInProgram(prog, &fset)
+	if !found {
+		return 0, nil
+	}
+	line = mapCompiledLine(consumer, line, col, lineMap)
+	return line, fmt.Errorf("%s: line %d: %s", rel, line, msg)
+}
+
+func isAsyncTransformError(text string) bool {
+	t := strings.ToLower(text)
+	return strings.Contains(t, "await") || strings.Contains(t, "async")
 }
 
 func (p *Pages) compileTemplate(rel, src string, stripTS, isMarkdown bool) (*compiledTemplate, error) {
@@ -213,7 +179,13 @@ func (p *Pages) compileTemplate(rel, src string, stripTS, isMarkdown bool) (*com
 			tmpl.err = fmt.Errorf("%s: line 1: front matter: %v", rel, err)
 			return tmpl, tmpl.err
 		}
-		tmpl.frontMatter = fm
+		if len(fm) > 0 {
+			normalized := make(map[string]any, len(fm))
+			for k, v := range fm {
+				normalized[k] = normalizeYAMLValue(v)
+			}
+			tmpl.frontMatter = normalized
+		}
 		src = body
 	}
 
@@ -222,16 +194,23 @@ func (p *Pages) compileTemplate(rel, src string, stripTS, isMarkdown bool) (*com
 		tmpl.err = fmt.Errorf("%s: %v", rel, err)
 		return tmpl, tmpl.err
 	}
+	static := true
+	var staticOut strings.Builder
 	for _, part := range parts {
-		if part.kind == partLiteral || part.kind == partComment {
+		if part.kind == partLiteral {
+			staticOut.WriteString(part.text)
 			continue
 		}
-		if errLine, err := scanAsync(part.text, part.line); err != nil {
-			tmpl.err = fmt.Errorf("%s: line %d: %v", rel, errLine, err)
-			return tmpl, tmpl.err
+		if part.kind == partComment {
+			continue
 		}
+		static = false
+		break
 	}
-
+	if static {
+		tmpl.static = true
+		tmpl.staticOut = staticOut.String()
+	}
 	gen, lineMap := generateTemplate(parts)
 	tmpl.lineMap = lineMap
 	loader := api.LoaderJS
@@ -253,13 +232,21 @@ func (p *Pages) compileTemplate(rel, src string, stripTS, isMarkdown bool) (*com
 		if e.Location != nil && e.Location.Line > 0 {
 			srcLine = mapInputLine(lineMap, e.Location.Line)
 		}
-		tmpl.err = fmt.Errorf("%s: line %d: %s: %s", rel, srcLine, label, e.Text)
+		if isAsyncTransformError(e.Text) {
+			tmpl.err = fmt.Errorf("%s: line %d: pages are synchronous on this platform: %s: %s", rel, srcLine, label, e.Text)
+		} else {
+			tmpl.err = fmt.Errorf("%s: line %d: %s: %s", rel, srcLine, label, e.Text)
+		}
 		return tmpl, tmpl.err
 	}
 	if len(res.Map) > 0 {
 		if c, perr := sourcemap.Parse(rel, res.Map); perr == nil {
 			tmpl.consumer = c
 		}
+	}
+	if _, aerr := checkAsyncProgram(rel, string(res.Code), tmpl.consumer, lineMap); aerr != nil {
+		tmpl.err = aerr
+		return tmpl, tmpl.err
 	}
 	prog, cerr := goja.Compile(rel, string(res.Code), false)
 	if cerr != nil {
@@ -316,12 +303,8 @@ func mapRuntimeTemplateLine(tmpl *compiledTemplate, outLine int) int {
 	return mapInputLine(tmpl.lineMap, inLine)
 }
 
-func (p *Pages) compileCode(rel, src string, stripTS bool) (*compiledCode, error) {
+func (p *Pages) compileCode(rel, src string, stripTS, checkAsync bool) (*compiledCode, error) {
 	code := &compiledCode{file: rel, hash: sha256Hex([]byte(src))}
-	if errLine, err := scanAsync(src, 1); err != nil {
-		code.err = fmt.Errorf("%s: line %d: %v", rel, errLine, err)
-		return code, code.err
-	}
 	loader := api.LoaderJS
 	label := "JavaScript"
 	if stripTS {
@@ -342,12 +325,22 @@ func (p *Pages) compileCode(rel, src string, stripTS bool) (*compiledCode, error
 		if e.Location != nil && e.Location.Line > 0 {
 			line = e.Location.Line
 		}
-		code.err = fmt.Errorf("%s: line %d: %s: %s", rel, line, label, e.Text)
+		if isAsyncTransformError(e.Text) {
+			code.err = fmt.Errorf("%s: line %d: pages are synchronous on this platform: %s: %s", rel, line, label, e.Text)
+		} else {
+			code.err = fmt.Errorf("%s: line %d: %s: %s", rel, line, label, e.Text)
+		}
 		return code, code.err
 	}
 	if len(res.Map) > 0 {
 		if c, perr := sourcemap.Parse(rel, res.Map); perr == nil {
 			code.consumer = c
+		}
+	}
+	if checkAsync {
+		if _, aerr := checkAsyncProgram(rel, string(res.Code), code.consumer, nil); aerr != nil {
+			code.err = aerr
+			return code, code.err
 		}
 	}
 	wrapped := "(function(exports, module, require, __filename, __dirname) {\n" + string(res.Code) + "\n})"

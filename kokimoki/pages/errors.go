@@ -294,9 +294,18 @@ func (rt *pageRuntime) renderNotFoundPage(tmpl *compiledTemplate) bool {
 	}
 	nr.initContext(rt.vm)
 	nr.state.resp.status = 404
-	out, err := nr.renderTemplate(tmpl, "")
-	if err != nil {
-		return false
+	var out string
+	if tmpl.static {
+		out = tmpl.staticOut
+	} else {
+		var err error
+		out, err = nr.renderTemplate(tmpl, "")
+		if err != nil {
+			// A failing +404 template must be logged once and fall back to the
+			// plain 404.
+			nr.p.logPageError(state, nr.toPageError(err))
+			return false
+		}
 	}
 	if nr.state.resp.sent {
 		rt.state.resp = nr.state.resp
@@ -305,6 +314,8 @@ func (rt *pageRuntime) renderNotFoundPage(tmpl *compiledTemplate) bool {
 	if root := nr.state.table.rootLayout; root != nil && root != tmpl {
 		if wrapped, werr := nr.renderTemplate(root, out); werr == nil {
 			out = wrapped
+		} else {
+			nr.p.logPageError(state, nr.toPageError(werr))
 		}
 	}
 	if nr.state.resp.headers.Get("Content-Type") == "" {

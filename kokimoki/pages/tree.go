@@ -4,10 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
 	"path"
 	"sort"
 	"strings"
+	"time"
 )
 
 type routeKind int
@@ -41,8 +43,11 @@ type staticEntry struct {
 	url     string // URL path, groups removed
 	hash    string // sha256 hex
 	size    int64
-	modTime int64
+	modTime time.Time
+	data    []byte // in-memory copy for small files; nil when streamed from FS
 }
+
+const staticMemoryLimit = 256 << 10 // files above this are hashed/served by streaming
 
 type routeEntry struct {
 	kind        routeKind
@@ -67,6 +72,7 @@ type privateEntry struct {
 
 type routeTable struct {
 	fsys fs.FS
+	gen  uint64
 
 	routes       []*routeEntry
 	layouts      map[string]*compiledTemplate // folder rel -> compiled layout
@@ -103,15 +109,142 @@ type codeStub struct {
 }
 
 type staticStub struct {
-	file string
-	url  string
-	raw  []byte
+	file    string
+	url     string
+	hash    string
+	size    int64
+	modTime time.Time
+	data    []byte
+}
+
+func loadStaticStub(fsys fs.FS, rel, url string) (*staticStub, error) {
+	f, err := fsys.Open(rel)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	st := &staticStub{file: rel, url: url, modTime: fi.ModTime()}
+	if fi.Size() >= 0 && fi.Size() <= staticMemoryLimit {
+		data, err := io.ReadAll(io.LimitReader(f, staticMemoryLimit+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) <= staticMemoryLimit {
+			st.data = data
+			st.size = int64(len(data))
+			st.hash = sha256Hex(data)
+			return st, nil
+		}
+		// Stat reported a small file but it grew; hash the rest by streaming.
+		h := sha256.New()
+		_, _ = h.Write(data)
+		n, err := io.Copy(h, f)
+		if err != nil {
+			return nil, err
+		}
+		st.size = int64(len(data)) + n
+		st.hash = hex.EncodeToString(h.Sum(nil))
+		return st, nil
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return nil, err
+	}
+	st.size = n
+	st.hash = hex.EncodeToString(h.Sum(nil))
+	return st, nil
+}
+
+func hashFileStream(fsys fs.FS, rel string) (string, error) {
+	f, err := fsys.Open(rel)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func isCodeOrTemplateExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".ts", ".ets", ".ejs", ".md", ".tsx", ".jsx":
+		return true
+	}
+	return false
+}
+
+// isServableStatic is the single rule deciding whether a path under pb_pages
+// may be served as a static file.
+func isServableStatic(rel string) bool {
+	rel = strings.TrimPrefix(rel, "/")
+	segs := strings.Split(rel, "/")
+	for i, seg := range segs {
+		if seg == "" {
+			continue
+		}
+		if i == 0 && seg == ".well-known" {
+			continue
+		}
+		if strings.HasPrefix(seg, ".") || strings.HasPrefix(seg, "_") ||
+			strings.HasPrefix(seg, "-") || strings.HasPrefix(seg, "+") {
+			return false
+		}
+	}
+	if len(segs) == 0 {
+		return false
+	}
+	name := segs[len(segs)-1]
+	lower := strings.ToLower(name)
+	if isCodeOrTemplateExt(path.Ext(name)) || strings.HasSuffix(lower, ".d.ts") {
+		return false
+	}
+	// Backups/editor leftovers of code or other files are never served.
+	if strings.HasSuffix(name, "~") || strings.HasSuffix(lower, ".bak") ||
+		strings.HasSuffix(lower, ".orig") || strings.HasSuffix(lower, ".swp") ||
+		strings.HasSuffix(lower, ".swo") || strings.HasSuffix(lower, ".save") {
+		return false
+	}
+	// Package metadata, lockfiles and TypeScript config at any level.
+	switch lower {
+	case "package.json", "package-lock.json", "npm-shrinkwrap.json",
+		"tsconfig.json", "pnpm-lock.yaml", "bun.lock", "bun.lockb", "deno.lock":
+		return false
+	}
+	if strings.HasSuffix(lower, ".lock") {
+		return false
+	}
+	return true
+}
+
+func routeHitsPocketBase(segs []routeSeg) (string, bool) {
+	if len(segs) == 0 {
+		return "", false
+	}
+	parts := make([]string, len(segs))
+	for i, s := range segs {
+		if s.param != "" {
+			parts[i] = "[" + s.param + "]"
+		} else {
+			parts[i] = s.lit
+		}
+	}
+	u := "/" + strings.Join(parts, "/")
+	return u, isPocketBasePath(u)
 }
 
 // buildTable walks fsys and builds the route table, compiling templates and code.
 func (p *Pages) buildTable(fsys fs.FS) (*routeTable, error) {
 	t := &routeTable{
 		fsys:         fsys,
+		gen:          p.gen.Add(1),
 		layouts:      map[string]*compiledTemplate{},
 		middleware:   map[string]*compiledCode{},
 		templates:    map[string]*compiledTemplate{},
@@ -174,8 +307,13 @@ func (p *Pages) buildTable(fsys fs.FS) (*routeTable, error) {
 
 		if d.IsDir() {
 			if inWellKnown {
-				// except node_modules and other private/ignored names
-				if name == "node_modules" || strings.HasPrefix(name, "-") || strings.HasPrefix(name, "+") {
+				// Hidden-name rules apply inside .well-known too, except the
+				// top-level .well-known folder name itself.
+				if name == "node_modules" {
+					return fs.SkipDir
+				}
+				if len(segs) > 1 && (strings.HasPrefix(name, "-") || strings.HasPrefix(name, "+") ||
+					strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".")) {
 					return fs.SkipDir
 				}
 				return nil
@@ -187,10 +325,6 @@ func (p *Pages) buildTable(fsys fs.FS) (*routeTable, error) {
 				return nil
 			}
 			if name == "node_modules" {
-				return fs.SkipDir
-			}
-			if rel == "api" {
-				addProblem("api/", 1, "pb_pages/api/ is not allowed (/api/ belongs to PocketBase)")
 				return fs.SkipDir
 			}
 			if strings.HasPrefix(name, ".") && !(len(segs) == 1 && name == ".well-known") {
@@ -223,28 +357,40 @@ func (p *Pages) buildTable(fsys fs.FS) (*routeTable, error) {
 			return nil
 		}
 
-		raw, readErr := fs.ReadFile(fsys, rel)
-		if readErr != nil {
-			addProblem(rel, 1, "reading: %v", readErr)
-			return nil
-		}
-
 		if inWellKnown {
-			// Everything under the top-level .well-known folder is static.
-			staticStubs = append(staticStubs, &staticStub{file: rel, url: "/" + rel, raw: raw})
+			// Under .well-known only static files are allowed; hidden names
+			// and code/template files are never served.
+			if !isServableStatic(rel) {
+				if isCodeOrTemplateExt(path.Ext(name)) {
+					addProblem(rel, 1, "code and template files are not allowed under .well-known")
+				}
+				return nil
+			}
+			st, serr := loadStaticStub(fsys, rel, "/"+rel)
+			if serr != nil {
+				addProblem(rel, 1, "reading: %v", serr)
+				return nil
+			}
+			staticStubs = append(staticStubs, st)
 			return nil
 		}
 
 		if inPrivate {
+			raw, readErr := fs.ReadFile(fsys, rel)
+			if readErr != nil {
+				addProblem(rel, 1, "reading: %v", readErr)
+				return nil
+			}
 			// Hidden/ignored files inside _private are still not useful; skip
 			// only dotfiles and -names. Keep other files for resolve().
+			lowerName := strings.ToLower(name)
 			if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "-") || strings.HasPrefix(name, "+") {
-				if strings.HasSuffix(name, ".tsx") || strings.HasSuffix(name, ".jsx") {
+				if strings.HasSuffix(lowerName, ".tsx") || strings.HasSuffix(lowerName, ".jsx") {
 					addProblem(rel, 1, "TSX/JSX components are not supported on this platform")
 				}
 				return nil
 			}
-			if strings.HasSuffix(name, ".tsx") || strings.HasSuffix(name, ".jsx") {
+			if strings.HasSuffix(lowerName, ".tsx") || strings.HasSuffix(lowerName, ".jsx") {
 				addProblem(rel, 1, "TSX/JSX components are not supported on this platform")
 				return nil
 			}
@@ -307,19 +453,21 @@ func (p *Pages) buildTable(fsys fs.FS) (*routeTable, error) {
 			return nil
 		}
 
-		if strings.HasSuffix(name, ".tsx") || strings.HasSuffix(name, ".jsx") {
+		lowerName := strings.ToLower(name)
+		if strings.HasSuffix(lowerName, ".tsx") || strings.HasSuffix(lowerName, ".jsx") {
 			addProblem(rel, 1, "TSX/JSX templates are not supported on this platform")
 			return nil
 		}
-		if strings.HasSuffix(name, ".d.ts") {
+		if strings.HasSuffix(lowerName, ".d.ts") {
 			return nil
 		}
 
 		dir := parentDir(rel)
 		ext := path.Ext(name)
+		lowerExt := strings.ToLower(ext)
 		base := strings.TrimSuffix(name, ext)
 
-		switch ext {
+		switch lowerExt {
 		case ".ets", ".ejs", ".md":
 			if strings.ContainsAny(base, "[]") && !validParamSegment(base) {
 				addProblem(rel, 1, "invalid parameter segment (a parameter must be the whole segment)")
@@ -330,7 +478,12 @@ func (p *Pages) buildTable(fsys fs.FS) (*routeTable, error) {
 				addProblem(rel, 1, "%s and %s both claim the same URL", prev.file, rel)
 				return nil
 			}
-			pages[key] = &pageStub{file: rel, dir: dir, base: base, kind: ext[1:], raw: raw}
+			raw, readErr := fs.ReadFile(fsys, rel)
+			if readErr != nil {
+				addProblem(rel, 1, "reading: %v", readErr)
+				return nil
+			}
+			pages[key] = &pageStub{file: rel, dir: dir, base: base, kind: lowerExt[1:], raw: raw}
 		case ".ts":
 			if strings.HasPrefix(name, "+") {
 				addProblem(rel, 1, "invalid framework file")
@@ -341,15 +494,29 @@ func (p *Pages) buildTable(fsys fs.FS) (*routeTable, error) {
 				addProblem(rel, 1, "%s and %s both claim the same code URL", prev.file, rel)
 				return nil
 			}
+			raw, readErr := fs.ReadFile(fsys, rel)
+			if readErr != nil {
+				addProblem(rel, 1, "reading: %v", readErr)
+				return nil
+			}
 			codes[key] = &codeStub{file: rel, dir: dir, base: base, ext: "ts", raw: raw}
 		default:
-			// Everything else is a static file.
+			// Everything else is a static file, subject to the static
+			// eligibility rule.
+			if !isServableStatic(rel) {
+				return nil
+			}
 			urlSegs, ok := staticURLSegments(rel)
 			if !ok {
 				addProblem(rel, 1, "invalid static file path")
 				return nil
 			}
-			staticStubs = append(staticStubs, &staticStub{file: rel, url: urlPath(urlSegs), raw: raw})
+			st, serr := loadStaticStub(fsys, rel, urlPath(urlSegs))
+			if serr != nil {
+				addProblem(rel, 1, "reading: %v", serr)
+				return nil
+			}
+			staticStubs = append(staticStubs, st)
 		}
 
 		return nil
@@ -360,7 +527,7 @@ func (p *Pages) buildTable(fsys fs.FS) (*routeTable, error) {
 
 	// Compile private files first so includes/resolves can resolve them.
 	for rel, raw := range privFiles {
-		ext := path.Ext(rel)
+		ext := strings.ToLower(path.Ext(rel))
 		entry := &privateEntry{file: rel}
 		switch ext {
 		case ".ets", ".ejs", ".md":
@@ -371,7 +538,7 @@ func (p *Pages) buildTable(fsys fs.FS) (*routeTable, error) {
 			t.templates[rel] = tmpl
 			t.hashes[tmpl.hash] = struct{}{}
 		case ".ts", ".js":
-			code, cerr := p.compileCode(rel, string(raw), ext == ".ts")
+			code, cerr := p.compileCode(rel, string(raw), ext == ".ts", true)
 			recordErr(cerr)
 			code.kind = "private"
 			entry.kind = "code"
@@ -414,7 +581,7 @@ func (p *Pages) buildTable(fsys fs.FS) (*routeTable, error) {
 			addProblem(rel, 1, "reading: %v", err)
 			continue
 		}
-		code, cerr := p.compileCode(rel, string(raw), strings.HasSuffix(rel, ".ts"))
+		code, cerr := p.compileCode(rel, string(raw), strings.HasSuffix(rel, ".ts"), true)
 		recordErr(cerr)
 		code.kind = "middleware"
 		midByDir[dir] = code
@@ -476,6 +643,10 @@ func (p *Pages) buildTable(fsys fs.FS) (*routeTable, error) {
 			addProblem(entry.file, 1, "%v", err)
 			continue
 		}
+		if u, bad := routeHitsPocketBase(segs); bad {
+			addProblem(entry.file, 1, "route %s belongs to PocketBase (/api and /_ are reserved)", u)
+			continue
+		}
 		route := &routeEntry{
 			kind:        routePage,
 			file:        entry.file,
@@ -487,7 +658,7 @@ func (p *Pages) buildTable(fsys fs.FS) (*routeTable, error) {
 			middlewares: middlewaresForDir(entry.dir, midByDir),
 		}
 		if cs, ok := codes[joinKey(entry.dir, entry.base)]; ok {
-			code, cerr := p.compileCode(cs.file, string(cs.raw), true)
+			code, cerr := p.compileCode(cs.file, string(cs.raw), true, true)
 			recordErr(cerr)
 			code.kind = "pagecode"
 			route.code = code
@@ -499,7 +670,7 @@ func (p *Pages) buildTable(fsys fs.FS) (*routeTable, error) {
 	}
 
 	for key, cs := range codes {
-		code, cerr := p.compileCode(cs.file, string(cs.raw), cs.ext == "ts")
+		code, cerr := p.compileCode(cs.file, string(cs.raw), cs.ext == "ts", true)
 		recordErr(cerr)
 		code.kind = "endpoint"
 		t.code[cs.file] = code
@@ -507,6 +678,10 @@ func (p *Pages) buildTable(fsys fs.FS) (*routeTable, error) {
 		segs, err := pageSegments(cs.dir, cs.base, false)
 		if err != nil {
 			addProblem(cs.file, 1, "%v", err)
+			continue
+		}
+		if u, bad := routeHitsPocketBase(segs); bad {
+			addProblem(cs.file, 1, "route %s belongs to PocketBase (/api and /_ are reserved)", u)
 			continue
 		}
 		route := &routeEntry{
@@ -528,12 +703,17 @@ func (p *Pages) buildTable(fsys fs.FS) (*routeTable, error) {
 			addProblem(st.file, 1, "invalid static path")
 			continue
 		}
-		sum := sha256.Sum256(st.raw)
+		if u, bad := routeHitsPocketBase(segs); bad {
+			addProblem(st.file, 1, "route %s belongs to PocketBase (/api and /_ are reserved)", u)
+			continue
+		}
 		se := &staticEntry{
-			file: st.file,
-			url:  st.url,
-			hash: hex.EncodeToString(sum[:]),
-			size: int64(len(st.raw)),
+			file:    st.file,
+			url:     st.url,
+			hash:    st.hash,
+			size:    st.size,
+			modTime: st.modTime,
+			data:    st.data,
 		}
 		t.static[st.file] = se
 		route := &routeEntry{

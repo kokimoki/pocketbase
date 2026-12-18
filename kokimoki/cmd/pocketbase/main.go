@@ -103,6 +103,14 @@ func main() {
 		"the maximum lifetime of a single $background.run call",
 	)
 
+	var pagesTimeout time.Duration
+	app.RootCmd.PersistentFlags().DurationVar(
+		&pagesTimeout,
+		"pagesTimeout",
+		5*time.Minute,
+		"the maximum execution time of a single page request (0 = no timeout)",
+	)
+
 	app.RootCmd.ParseFlags(os.Args[1:])
 
 	// ---------------------------------------------------------------
@@ -117,8 +125,9 @@ func main() {
 
 	pagesDir := filepath.Join(app.DataDir(), "../pb_pages")
 	pg, err := pages.New(app, pages.Config{
-		FS:    os.DirFS(pagesDir),
-		Watch: app.IsDev(),
+		FS:      os.DirFS(pagesDir),
+		Watch:   app.IsDev(),
+		Timeout: pagesTimeout,
 	})
 	if err != nil {
 		log.Fatal(err)

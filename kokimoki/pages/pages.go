@@ -1,6 +1,7 @@
 package pages
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -31,7 +32,19 @@ type Config struct {
 	// Logger is used for logs. Nil uses app.Logger().
 	Logger *slog.Logger
 	// AroundRun wraps every page execution on a borrowed runtime. Optional.
+	// When set, the host owns execution deadlines: Config.Timeout and the
+	// request-context cancellation watcher are ignored.
 	AroundRun func(vm *goja.Runtime, run func() error) error
+	// Timeout is the maximum execution time of one page request when
+	// AroundRun is nil (0 = no timeout). When it fires, the runtime is
+	// interrupted; when the client disconnects, the request context
+	// cancellation also interrupts the runtime. Ignored when AroundRun is set.
+	Timeout time.Duration
+	// Scheme optionally reports the external URL scheme ("http"/"https") for
+	// a request behind a TLS-terminating proxy. Nil preserves the default
+	// (e.IsTLS(): https only on direct TLS). When it returns "https", default
+	// cookies are Secure and ctx.req.url.origin/href use https.
+	Scheme func(*http.Request) string
 }
 
 // BuildError wraps every problem found while building the route table (New or
@@ -76,6 +89,10 @@ type Pages struct {
 	runMu sync.RWMutex
 	run   func(func(*goja.Runtime) error) error
 
+	// gen numbers route table builds so per-runtime caches from an older
+	// table can be dropped whole.
+	gen atomic.Uint64
+
 	// compileCount counts Goja programs compiled by this Pages instance (table
 	// builds and lazy module compiles). Per-instance so concurrent tests and
 	// multiple Pages instances never observe each other's compiles.
@@ -84,10 +101,15 @@ type Pages struct {
 	lazyMu    sync.Mutex
 	lazyCodes map[string]*lazyCompileEntry
 
+	reloadMu sync.Mutex
+	// fsMu orders filesystem scans against request handling so a host/test
+	// filesystem mutation followed by a request is ordered before watcher
+	// scans (and avoids data races with in-memory fs.FS implementations).
+	fsMu sync.RWMutex
+
 	watchMu   sync.Mutex
 	watchStop chan struct{}
 	watchDone chan struct{}
-	watchSig  string
 }
 
 // New creates the pages package from cfg.FS. A tree that cannot be routed or
@@ -158,6 +180,10 @@ func (p *Pages) Reload() error {
 	if !p.enabled {
 		return nil
 	}
+	p.fsMu.Lock()
+	defer p.fsMu.Unlock()
+	p.reloadMu.Lock()
+	defer p.reloadMu.Unlock()
 	table, err := p.buildTable(p.cfg.FS)
 	if err != nil {
 		p.logger.Error("[pages] reload failed", slog.String("error", err.Error()))
@@ -205,25 +231,21 @@ func (p *Pages) Close() {
 func (p *Pages) startWatcher() {
 	p.watchStop = make(chan struct{})
 	p.watchDone = make(chan struct{})
-	p.watchSig = p.treeSignature()
 	stopCh := p.watchStop
 	doneCh := p.watchDone
+	prev := map[string]treeFileStat{}
+	_, prev = p.scanTreeChanged(nil)
 	go func() {
 		defer close(doneCh)
-		ticker := time.NewTicker(200 * time.Millisecond)
+		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-stopCh:
 				return
 			case <-ticker.C:
-				sig := p.treeSignature()
-				p.watchMu.Lock()
-				changed := sig != p.watchSig
-				if changed {
-					p.watchSig = sig
-				}
-				p.watchMu.Unlock()
+				changed, next := p.scanTreeChanged(prev)
+				prev = next
 				if changed {
 					_ = p.Reload() // Reload logs its own build problems and keeps the old table
 				}
@@ -245,11 +267,23 @@ func (p *Pages) stopWatcher() {
 	}
 }
 
-func (p *Pages) treeSignature() string {
+type treeFileStat struct {
+	size    int64
+	modTime time.Time
+	hash    string
+}
+
+// scanTreeChanged compares size and modification time with prev first and only
+// re-hashes files that differ (or whose mtime is unavailable, e.g. in-memory
+// test filesystems).
+func (p *Pages) scanTreeChanged(prev map[string]treeFileStat) (bool, map[string]treeFileStat) {
+	p.fsMu.Lock()
+	defer p.fsMu.Unlock()
+	next := map[string]treeFileStat{}
+	changed := false
 	if p.cfg.FS == nil {
-		return ""
+		return false, next
 	}
-	var parts []string
 	_ = fs.WalkDir(p.cfg.FS, ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil || rel == "." {
 			return nil
@@ -263,15 +297,38 @@ func (p *Pages) treeSignature() string {
 		if !d.Type().IsRegular() {
 			return nil
 		}
-		raw, rerr := fs.ReadFile(p.cfg.FS, rel)
-		if rerr != nil {
+		fi, ierr := d.Info()
+		if ierr != nil {
 			return nil
 		}
-		parts = append(parts, rel+":"+sha256Hex(raw))
+		size := fi.Size()
+		mt := fi.ModTime()
+		if old, ok := prev[rel]; ok && old.size == size && old.modTime.Equal(mt) && !mt.IsZero() {
+			next[rel] = old
+			return nil
+		}
+		hash, herr := hashFileStream(p.cfg.FS, rel)
+		if herr != nil {
+			return nil
+		}
+		st := treeFileStat{size: size, modTime: mt, hash: hash}
+		next[rel] = st
+		if old, ok := prev[rel]; !ok || old.hash != hash {
+			changed = true
+		}
 		return nil
 	})
-	sort.Strings(parts)
-	return strings.Join(parts, "|")
+	if len(prev) != len(next) {
+		changed = true
+	} else {
+		for k := range next {
+			if _, ok := prev[k]; !ok {
+				changed = true
+				break
+			}
+		}
+	}
+	return changed, next
 }
 
 func isPocketBasePath(p string) bool {
@@ -300,18 +357,21 @@ func (p *Pages) handleRequest(e *core.RequestEvent) error {
 	if isPocketBasePath(reqPath) {
 		return e.Next()
 	}
+	p.fsMu.RLock()
 	table := p.table.Load()
+	p.fsMu.RUnlock()
 	if table == nil {
 		return e.Next()
 	}
 
+	// Consult the fingerprint table before route matching so fingerprinted
+	// asset URLs are never shadowed by [param] routes.
+	if se, ok := table.fingerprints[strings.TrimRight(reqPath, "/")]; ok {
+		return p.serveStatic(e, table, se, true)
+	}
+
 	route, _ := table.matchRoute(reqPath)
-	if route == nil {
-		// fingerprinted static URL?
-		if se, ok := table.fingerprints[strings.TrimRight(reqPath, "/")]; ok {
-			return p.serveStatic(e, table, se, true)
-		}
-	} else {
+	if route != nil {
 		if route.kind == routeStatic {
 			if e.Request.Method != http.MethodGet && e.Request.Method != http.MethodHead {
 				return e.Next()
@@ -335,6 +395,16 @@ func (p *Pages) handleRequest(e *core.RequestEvent) error {
 	if err != nil && isNotFoundErr(err) && !e.Written() &&
 		(e.Request.Method == http.MethodGet || e.Request.Method == http.MethodHead) &&
 		table.notFoundTmpl != nil {
+		// A static +404 with no root middleware or root layout needs no
+		// runtime at all.
+		if table.notFoundTmpl.static && table.rootMiddleware == nil && table.rootLayout == nil {
+			resp := newPageResponse()
+			resp.status = http.StatusNotFound
+			resp.headers.Set("Content-Type", "text/html; charset=utf-8")
+			resp.body = table.notFoundTmpl.staticOut
+			resp.sent = true
+			return p.writeResponse(e, resp)
+		}
 		state := &requestState{
 			p:      p,
 			table:  table,
@@ -342,7 +412,7 @@ func (p *Pages) handleRequest(e *core.RequestEvent) error {
 			path:   reqPath,
 			params: map[string]string{},
 		}
-		return p.runNotFound(e, state)
+		return p.runNotFound(e, state, err)
 	}
 	return err
 }
@@ -368,10 +438,12 @@ func (p *Pages) runRequest(e *core.RequestEvent, state *requestState) error {
 	})
 }
 
-func (p *Pages) runNotFound(e *core.RequestEvent, state *requestState) error {
+func (p *Pages) runNotFound(e *core.RequestEvent, state *requestState, origErr error) error {
 	run := p.getRun()
 	if run == nil {
-		return e.Next()
+		// e.Next() already ran once in handleRequest; return the original
+		// result/error instead of advancing the handler chain a second time.
+		return origErr
 	}
 	return p.runWith(e, state, run, func(vm *goja.Runtime) {
 		p.executeNotFound(vm, state)
@@ -381,42 +453,76 @@ func (p *Pages) runNotFound(e *core.RequestEvent, state *requestState) error {
 func (p *Pages) runWith(e *core.RequestEvent, state *requestState, run func(func(*goja.Runtime) error) error, exec func(*goja.Runtime)) error {
 	var reqErr *pageError
 	rendered := false
+	var snap *pageResponse
 	execErr := run(func(vm *goja.Runtime) error {
-		vm.ClearInterrupt()
+		// The outermost defer guarantees that nothing can panic out of the
+		// function passed to run(): the jsvm pool never clears busy on panic.
 		defer func() {
 			if r := recover(); r != nil {
 				pe := newPageError(500, fmt.Sprintf("pages: panic: %v", r), "", 0)
+				reqErr = pe
 				if !rendered && (state.resp == nil || !state.resp.sent) {
-					p.renderRequestError(vm, state, pe)
+					p.logPageError(state, pe)
+					state.resp = newPageResponse()
+					rt := &pageRuntime{state: state, p: p}
+					detailed := p.app != nil && p.app.IsDev()
+					rt.writeBuiltinErrorPage(&pageError{status: 500, message: "Something went wrong"}, detailed)
 					rendered = true
-					reqErr = pe
 				}
 			}
 			vm.ClearInterrupt()
+			// Snapshot and seal the response before the runtime is returned to
+			// the pool; a stale ctx kept in module scope can no longer mutate
+			// what Go writes, and later ctx.res calls throw.
+			if state.resp != nil {
+				state.resp.sealed.Store(true)
+				snap = state.resp.clone()
+			}
 		}()
-		call := func() error {
-			exec(vm)
-			return nil
-		}
-		if p.cfg.AroundRun != nil {
-			aerr := callAround(p.cfg.AroundRun, vm, call)
-			if aerr != nil {
-				pe := newPageError(500, aerr.Error(), "", 0)
-				if !rendered && (state.resp == nil || !state.resp.sent) {
-					p.renderRequestError(vm, state, pe)
-					rendered = true
+
+		func() {
+			stop := func() {}
+			if p.cfg.AroundRun == nil {
+				stop = p.armDeadline(vm, e)
+			}
+			defer func() {
+				r := recover()
+				stop()
+				if r != nil {
+					pe := newPageError(500, fmt.Sprintf("pages: panic: %v", r), "", 0)
+					if !rendered && (state.resp == nil || !state.resp.sent) {
+						p.safeRenderRequestError(vm, state, pe)
+						rendered = true
+						reqErr = pe
+					}
 				}
+				vm.ClearInterrupt()
+			}()
+			vm.ClearInterrupt()
+			call := func() error {
+				exec(vm)
+				return nil
+			}
+			if p.cfg.AroundRun != nil {
+				aerr := callAround(p.cfg.AroundRun, vm, call)
+				if aerr != nil {
+					pe := newPageError(500, aerr.Error(), "", 0)
+					if !rendered && (state.resp == nil || !state.resp.sent) {
+						p.safeRenderRequestError(vm, state, pe)
+						rendered = true
+					}
+					reqErr = pe
+				}
+			} else {
+				call()
+			}
+			if state.resp == nil && !rendered {
+				pe := newPageError(500, "pages: request produced no response", "", 0)
+				p.safeRenderRequestError(vm, state, pe)
+				rendered = true
 				reqErr = pe
 			}
-		} else {
-			call()
-		}
-		if state.resp == nil && !rendered {
-			pe := newPageError(500, "pages: request produced no response", "", 0)
-			p.renderRequestError(vm, state, pe)
-			rendered = true
-			reqErr = pe
-		}
+		}()
 		return nil
 	})
 	if execErr != nil && reqErr == nil {
@@ -448,7 +554,73 @@ func (p *Pages) runWith(e *core.RequestEvent, state *requestState, run func(func
 			rt.writeBuiltinErrorPage(&pageError{status: 500, message: "Something went wrong"}, false)
 		}
 	}
-	return p.writeResponse(e, state.resp)
+	if snap == nil {
+		state.resp.sealed.Store(true)
+		snap = state.resp.clone()
+	}
+	return p.writeResponse(e, snap)
+}
+
+// armDeadline interrupts vm on Config.Timeout or request-context cancellation
+// when the host has not supplied AroundRun. Callbacks are serialized with stop
+// so no Interrupt can run after run() returns and the runtime is cleared.
+func (p *Pages) armDeadline(vm *goja.Runtime, e *core.RequestEvent) func() {
+	timeout := p.cfg.Timeout
+	var reqCtx context.Context
+	if e != nil && e.Request != nil {
+		reqCtx = e.Request.Context()
+	}
+	if timeout <= 0 && (reqCtx == nil || reqCtx.Done() == nil) {
+		return func() {}
+	}
+	var mu sync.Mutex
+	stopped := false
+	interrupt := func(reason string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if stopped {
+			return
+		}
+		vm.Interrupt(reason)
+	}
+	var stopTimer func() bool
+	if timeout > 0 {
+		timer := time.AfterFunc(timeout, func() { interrupt("pages: request timeout") })
+		stopTimer = timer.Stop
+	}
+	var stopCtx func() bool
+	if reqCtx != nil && reqCtx.Done() != nil {
+		stopCtx = context.AfterFunc(reqCtx, func() { interrupt("pages: request cancelled") })
+	}
+	return func() {
+		mu.Lock()
+		if stopped {
+			mu.Unlock()
+			return
+		}
+		stopped = true
+		mu.Unlock()
+		if stopTimer != nil {
+			stopTimer()
+		}
+		if stopCtx != nil {
+			stopCtx()
+		}
+	}
+}
+
+// safeRenderRequestError renders +error inside the borrowed runtime without
+// ever letting a panic escape the executor callback.
+func (p *Pages) safeRenderRequestError(vm *goja.Runtime, state *requestState, pe *pageError) {
+	defer func() {
+		if r := recover(); r != nil {
+			p.logPageError(state, pe)
+			state.resp = newPageResponse()
+			rt := &pageRuntime{state: state, p: p}
+			rt.writeBuiltinErrorPage(&pageError{status: 500, message: "Something went wrong"}, false)
+		}
+	}()
+	p.renderRequestError(vm, state, pe)
 }
 
 func callAround(mw func(*goja.Runtime, func() error) error, vm *goja.Runtime, call func() error) (err error) {
@@ -475,6 +647,9 @@ func (p *Pages) writeResponse(e *core.RequestEvent, resp *pageResponse) error {
 	status := resp.status
 	if status == 0 {
 		status = http.StatusOK
+	}
+	if !validHTTPStatus(status) {
+		status = http.StatusInternalServerError
 	}
 	if resp.fileRel != "" {
 		fsys := resp.fileFS
@@ -538,8 +713,15 @@ func (p *Pages) lazyCompile(rel string, raw []byte, stripTS bool) (*compiledCode
 	}
 	p.lazyMu.Unlock()
 
+	checkAsync := true
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "node_modules" {
+			checkAsync = false
+			break
+		}
+	}
 	entry.once.Do(func() {
-		code, err := p.compileCode(rel, string(raw), stripTS)
+		code, err := p.compileCode(rel, string(raw), stripTS, checkAsync)
 		if err != nil {
 			entry.err = &pageError{status: 500, message: err.Error(), file: rel}
 			return

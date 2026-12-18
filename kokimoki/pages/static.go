@@ -82,39 +82,105 @@ func (p *Pages) serveStatic(e *core.RequestEvent, snap *routeTable, se *staticEn
 	if e.Request.Method != http.MethodGet && e.Request.Method != http.MethodHead {
 		return e.Next()
 	}
+	table := snap
+	cur := se
+	for attempt := 0; attempt < 2; attempt++ {
+		if cur.data != nil {
+			// Small files are served from the exact bytes that were hashed, so
+			// ETag, Content-Length, fingerprint and body always agree.
+			return p.writeStaticData(e, cur, cur.data, fingerprinted)
+		}
+		rel, ok := safeRelPath(cur.file)
+		if !ok {
+			return e.NotFoundError("", nil)
+		}
+		f, err := table.fsys.Open(rel)
+		if err != nil {
+			return e.NotFoundError("", nil)
+		}
+		fi, serr := f.Stat()
+		if serr != nil || fi.IsDir() {
+			f.Close()
+			return e.NotFoundError("", nil)
+		}
+		if fi.Size() == cur.size && fi.ModTime().Equal(cur.modTime) {
+			err := p.writeStaticStream(e, cur, f, fingerprinted)
+			f.Close()
+			return err
+		}
+		f.Close()
+		// The file changed on disk without a reload. Trigger/await a reload
+		// and serve from the new table, or refuse if it cannot be refreshed.
+		if attempt == 0 {
+			_ = p.Reload()
+			newTable := p.table.Load()
+			if newTable == nil || newTable.gen == table.gen {
+				return e.NotFoundError("", nil)
+			}
+			if fingerprinted {
+				trimmed := strings.TrimRight(e.Request.URL.Path, "/")
+				fp, ok := newTable.fingerprints[trimmed]
+				if !ok || fp.file != cur.file {
+					return e.NotFoundError("", nil)
+				}
+				table = newTable
+				cur = fp
+			} else {
+				newSe := newTable.static[cur.file]
+				if newSe == nil {
+					return e.NotFoundError("", nil)
+				}
+				table = newTable
+				cur = newSe
+			}
+			continue
+		}
+		return e.NotFoundError("", nil)
+	}
+	return e.NotFoundError("", nil)
+}
+
+func (p *Pages) writeStaticData(e *core.RequestEvent, se *staticEntry, data []byte, fingerprinted bool) error {
 	etag := `"` + se.hash + `"`
 	if inm := e.Request.Header.Get("If-None-Match"); inm != "" && etagMatches(inm, etag) {
 		e.Response.Header().Set("ETag", etag)
 		e.Response.WriteHeader(http.StatusNotModified)
 		return nil
 	}
-	rel, ok := safeRelPath(se.file)
-	if !ok {
-		return e.NotFoundError("", nil)
-	}
-	f, err := snap.fsys.Open(rel)
-	if err != nil {
-		return e.NotFoundError("", nil)
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil || fi.IsDir() {
-		return e.NotFoundError("", nil)
-	}
 	h := e.Response.Header()
-	h.Set("Content-Type", contentTypeFor(rel))
+	h.Set("Content-Type", contentTypeFor(se.file))
 	h.Set("ETag", etag)
 	if fingerprinted {
 		h.Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
-	if se.size > 0 {
-		h.Set("Content-Length", itoa(se.size))
-	}
+	h.Set("Content-Length", itoa(int64(len(data))))
 	e.Response.WriteHeader(http.StatusOK)
 	if e.Request.Method == http.MethodHead {
 		return nil
 	}
-	_, err = io.Copy(e.Response, f)
+	_, err := e.Response.Write(data)
+	return err
+}
+
+func (p *Pages) writeStaticStream(e *core.RequestEvent, se *staticEntry, f io.Reader, fingerprinted bool) error {
+	etag := `"` + se.hash + `"`
+	if inm := e.Request.Header.Get("If-None-Match"); inm != "" && etagMatches(inm, etag) {
+		e.Response.Header().Set("ETag", etag)
+		e.Response.WriteHeader(http.StatusNotModified)
+		return nil
+	}
+	h := e.Response.Header()
+	h.Set("Content-Type", contentTypeFor(se.file))
+	h.Set("ETag", etag)
+	if fingerprinted {
+		h.Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	h.Set("Content-Length", itoa(se.size))
+	e.Response.WriteHeader(http.StatusOK)
+	if e.Request.Method == http.MethodHead {
+		return nil
+	}
+	_, err := io.Copy(e.Response, f)
 	return err
 }
 
@@ -182,10 +248,39 @@ func (t *routeTable) assetURL(pathArg, currentFile string) string {
 	return pathArg
 }
 
-// resolveFileInFS resolves a ctx.res.file path relative to pb_pages.
+// isSourceFileRel reports whether a path is page/module/template source or a
+// framework file, which ctx.res.file never sends.
+func isSourceFileRel(rel string) bool {
+	for _, seg := range strings.Split(rel, "/") {
+		if strings.HasPrefix(seg, "+") {
+			return true
+		}
+	}
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".ts", ".tsx", ".js", ".jsx", ".ets", ".ejs", ".md":
+		return true
+	}
+	return false
+}
+
+// resolveFileInFS resolves a ctx.res.file path relative to pb_pages. It rejects
+// any '..' segment, NUL, backslash, absolute path, and source/template files.
+// Symlink confinement is delegated to the host's fs.FS.
 func resolveFileInFS(fsys fs.FS, p string) (string, bool) {
+	if p == "" || strings.ContainsRune(p, 0) || strings.ContainsRune(p, '\\') ||
+		strings.HasPrefix(p, "/") {
+		return "", false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
 	rel, ok := safeRelPath(p)
 	if !ok {
+		return "", false
+	}
+	if isSourceFileRel(rel) {
 		return "", false
 	}
 	fi, err := fs.Stat(fsys, rel)

@@ -17,6 +17,8 @@ pg, err := pages.New(app, pages.Config{
     // Env: func(name string) (string, bool) { ... }, // default os.LookupEnv
     // Logger: app.Logger(),
     // AroundRun: func(vm *goja.Runtime, run func() error) error { ... },
+    // Timeout: 5 * time.Minute, // default interrupt deadline when AroundRun is nil
+    // Scheme: func(r *http.Request) string { return "https" }, // behind a TLS proxy
 })
 if err != nil {
     // *pages.BuildError: .Problems lists every build problem (file: line: ...)
@@ -60,17 +62,31 @@ arguments and never installed as enumerable globals.
   with esbuild, never checked).
 - A request matches the route in Go (no JS), borrows a runtime through the
   jsvm executors `run`, and executes middleware, `load`/handlers, template and
-  layouts inside that one `run` call. Panics are recovered inside the call and
-  `vm.ClearInterrupt()` runs before and after. Responses are buffered and written
-  from Go after the runtime is released; `ctx.res.file` streams from the `fs.FS`
-  after release.
+  layouts inside that one `run` call. Fingerprinted asset URLs are checked
+  before route matching. One top-level recover guarantees nothing panics out of
+  the callback passed to `run` (so the jsvm pool never loses a busy runtime),
+  and `vm.ClearInterrupt()` runs before and after. Responses are snapshotted and
+  sealed before the runtime is released, then written from Go; a stale `ctx`
+  kept in module scope throws on any later `ctx.res` call. `ctx.res.file` streams
+  from the `fs.FS` after release.
 - `AroundRun` wraps each page request on the borrowed runtime (the hosted
   wrapper can arm its hook deadline there); returning an error aborts the request
-  with an error response.
-- Per-runtime instantiated exports/functions are cached in a Go-side, weakly
-  keyed map (one entry per content hash), pruned when files change. Overflow
-  one-off runtimes work with or without cache reuse. No global scope is added,
-  so a plain hook on the same pooled runtime sees no new enumerable globals.
+  with an error response. When `AroundRun` is set, the host owns the deadline and
+  `Config.Timeout` is ignored. When it is nil, `Config.Timeout` (0 = none)
+  interrupts the runtime after that duration, and request-context cancellation
+  (client disconnect) also interrupts it; the interrupt is cleared afterwards.
+- `Config.Scheme` optionally reports the external scheme behind a
+  TLS-terminating proxy. When it returns `"https"`, cookies default to `Secure`
+  and `ctx.req.url.origin`/`href` use `https`; nil preserves `e.IsTLS()`.
+- Per-runtime instantiated exports/functions are cached on the runtime itself:
+  `globalThis.__pagesRuntimeCache` is a non-enumerable, non-writable,
+  non-configurable data property holding a Go-backed object readable by tenant
+  JS. It exposes nothing but that runtime's own instantiated module/template
+  instances (keyed by file path + content hash), plus that runtime's existing
+  hook globals; a plain hook sees no new enumerable globals. The cache belongs to
+  the runtime, so overflow one-off runtimes are collected with it. A table
+  generation number drops the whole per-runtime cache on the runtime's next use
+  after a rebuild (`Reload`).
 
 ### Router order
 
@@ -124,7 +140,22 @@ myapp/
 | `_private/` | partials (`include`), modules (`ctx.resolve`, `require`), raw files; never routed |
 | other `_...`, `-...`, `.*` | ignored |
 | `node_modules/` | never routed or served; packages are `require`-able |
-| top-level `.well-known/` | exception to dot-ignore: served as static files |
+| top-level `.well-known/` | exception to dot-ignore for its own name; hidden-name rules still apply inside it |
+
+**Static files are public.** Every served file in `pb_pages` that is not in
+`_private/` is reachable by anyone, whatever `+middleware.ts` files exist:
+middleware does not run for static files. To protect a download, put the file
+under `_private/` and send it from an endpoint with `ctx.res.file('_private/...')`.
+Code/template extensions are matched case-insensitively and are never served
+static (`.TS`, `.ETS`, `.EJS`, `.MD`, `.TSX`, `.JSX`, including `.d.ts`); hidden
+names (`_`, `-`, `+`, `.`) are never served even inside `.well-known/`;
+`package.json`, `package-lock.json`, other lockfiles, `tsconfig.json` and
+backup-looking files (`*.bak`, `*~`, `*.orig`, `*.swp`) at any level are not
+served. Small static files are served from the bytes hashed at build time;
+large files (over 256 KiB) are streamed and hashed without staying in memory,
+and a size/mtime mismatch at request time triggers a reload or refuses rather
+than mixing old headers with new bytes. The watcher polls once a second,
+comparing size and mtime before re-hashing changed files.
 
 Pages are `.ets` (TypeScript inside EJS tags, types stripped), `.ejs` (same tags,
 plain JavaScript) and `.md` (EJS tags run as plain JS, then GitHub-flavoured
@@ -161,8 +192,15 @@ definition sees the previous content.
 
 Markdown `#` headings get ids: lowercased, characters other than `a-z 0-9 - _`
 and space removed, spaces turned into `-`. Relative image paths go through
-`ctx.asset`. Front-matter keys are passed to `ctx.meta(key, value)`. Layouts wrap
-Markdown pages like any other page.
+`ctx.asset`. `<%= %>` output is HTML-escaped and spliced into the rendered HTML
+after Markdown, so request data can never become Markdown or HTML; `<%- %>` is
+the raw escape hatch that goes into the Markdown source. Dangerous URL schemes
+(`javascript:`, `vbscript:`, `data:` except image `data:image/` for images) are
+refused in links/images rendered by goldmark. Front-matter keys are passed to
+`ctx.meta(key, value)` as defaults: values set later in middleware/handlers win,
+and an included Markdown partial's front matter never touches the page's meta.
+Each request gets its own copy of front-matter data. Layouts wrap Markdown pages
+like any other page.
 
 ## Page code, endpoints and middleware
 
@@ -206,21 +244,21 @@ inside the root layout, with status 404 (the template can still call
 | Member | |
 |---|---|
 | `ctx.app` | `$app` from the jsvm bindings (records, collections, settings) |
-| `ctx.req.method`, `.url` | `{ href, origin, pathname, search }` |
+| `ctx.req.method`, `.url` | `{ href, origin, pathname, search }`; `origin`/`href` use `Config.Scheme` when set |
 | `ctx.req.query(name)` / `{all:true}` / `()` | first string / array / all first values object |
 | `ctx.req.header(name)` | request header or `''` |
 | `ctx.req.cookie(name, {json})`, `.cookies()` | percent-decoded string/JSON or `undefined`; all cookies object |
-| `ctx.req.body()` | JSON object or form fields (repeated names -> arrays); cached |
+| `ctx.req.body()` | JSON object or form fields (repeated names -> arrays); cached; malformed bodies throw a 400 `ctx.httpError`-style error and rethrow the same error on a second call |
 | `ctx.req.files(name)` | array of PocketBase `*filesystem.File` uploads |
 | `ctx.req.ip`, `.event` | PocketBase `RealIP()` and the `RequestEvent` |
-| `ctx.res.status(code)` | default response status; returns `ctx.res` |
+| `ctx.res.status(code)` | default response status (100-999, otherwise throws); returns `ctx.res` |
 | `ctx.res.header(name[, value])` | set header (returns res) or read it back (`''` absent) |
 | `ctx.res.cookie(name, value, opts?)`, `.clearCookie(name, opts?)` | percent-encoded cookie; default `path=/`, `HttpOnly`, `SameSite=Lax`, `Secure` on TLS |
 | `ctx.res.redirect(location, {status=302}\|status)` | 3xx redirect (flash option is refused) |
 | `ctx.res.json(data)` / `json(status, data)` | JSON response |
 | `ctx.res.text(text)` / `text(status, text)` | plain text |
 | `ctx.res.html(html)` / `html(status, html)` | HTML as-is, no layouts |
-| `ctx.res.file(path)` | stream a file relative to `pb_pages` (confined to FS) |
+| `ctx.res.file(path)` | stream a non-source file relative to `pb_pages`; rejects `..`, NUL, backslash, absolute paths, code/template sources (`.ts`, `.js`, `.ets`, `.ejs`, `.md`, `+` files); `_private/` data files are allowed by explicit path; symlink confinement is the host `fs.FS`'s job |
 | `ctx.res.layout(false)` | disable layouts for this page; returns `ctx.res` |
 | `ctx.res.sent` | `true` once a response was sent |
 | `ctx.data` | plain object shared by middleware, handlers and templates (`data` shortcut) |
@@ -234,7 +272,7 @@ inside the root layout, with status 404 (the template can still call
 | `ctx.resolve(name, {mode})` | load `_private/` module (`require` default), or `raw`/`script`/`style` text |
 | `ctx.httpError(status, message)` | error to throw with a specific status |
 | `ctx.auth` | read-only PocketBase record from the `Authorization` header, or `null` |
-| `ctx.store(name, value?)` | app in-memory store (`$app.store()`) |
+| `ctx.store(name, value?)` | app in-memory store (`$app.store()`); values are JSON round-tripped, functions/cycles throw |
 | `ctx.dev` | `app.IsDev()` |
 | `ctx.error` | `{ status, message }` in `+error`/`+404` |
 | `ctx.flash`, `ctx.session`, `ctx.realtime`, `ctx.datastar`, `ctx.pb()` | refused with a clear error (see COMPATIBILITY) |
@@ -247,21 +285,29 @@ bare names from nearest `_private/` walking up from the calling file, then
 
 ## Synchronous-only
 
-This platform runs pages synchronously on the hook runtimes. `async`/`await`
-in code, middleware or private modules, an `await` in a template/Markdown tag, a
-handler/middleware returning a thenable/Promise, or a template printing a
-Promise are all refused with an error containing:
+This platform runs pages synchronously on the hook runtimes. At build time,
+the esbuild output for the app's own files (page code, endpoints, middleware,
+`_private/` modules, templates) is parsed with goja's parser and its AST is
+walked for async functions/arrows/methods, async generators, `await` and
+`for await`; those are refused with an error containing:
 
 ```
 pages are synchronous on this platform
 ```
 
-It never silently resolves or ignores a Promise. `async`/`await` in code,
-middleware, modules and templates is detected when the table is built, so `New`
-returns a `*BuildError` (and `Reload` keeps the old table and logs) naming the
-file and line; returned/printed Promises are refused at request time and, outside
-dev mode, answer with the generic error while the refusal detail goes to the
-logger.
+`New` returns a `*BuildError` (and `Reload` keeps the old table and logs) naming
+the file and the source-mapped line. Files under `node_modules/` are not checked,
+because libraries legitimately contain async functions that pages never call.
+
+At request time, a thenable returned by `load`, a handler, middleware or
+`next()`, or printed by a template, is refused the same way. What is **not**
+caught: a Promise created and consumed entirely inside synchronous tenant code
+that is not returned or printed, such as `Promise.resolve().then(...)`, or a
+library call whose Promise result is ignored. Goja exposes no pending-job or
+promise-reaction hook (and pages does not patch `Promise.prototype.then`), so
+goja drains those microtasks when the top-level program returns; they are
+neither refused nor reported. Async/await syntax and returned/printed thenables
+are enforced; fire-and-forget Promise side effects are not.
 
 ## Complete small example
 

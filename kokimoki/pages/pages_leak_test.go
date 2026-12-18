@@ -189,10 +189,10 @@ func TestReloadPrunesRuntimeCacheEntries(t *testing.T) {
 	}
 
 	old := te.pages.table.Load()
-	gonePageKey := "tpl:" + old.templates["gone-page.ejs"].hash
-	goneAPIKey := "mod:" + old.code["gone-api.ts"].hash
-	keepPageKey := "tpl:" + old.templates["keep-page.ejs"].hash
-	keepAPIKey := "mod:" + old.code["keep-api.ts"].hash
+	gonePageKey := "tpl:" + old.templates["gone-page.ejs"].file + "|" + old.templates["gone-page.ejs"].hash
+	goneAPIKey := "mod:" + old.code["gone-api.ts"].file + "|" + old.code["gone-api.ts"].hash
+	keepPageKey := "tpl:" + old.templates["keep-page.ejs"].file + "|" + old.templates["keep-page.ejs"].hash
+	keepAPIKey := "mod:" + old.code["keep-api.ts"].file + "|" + old.code["keep-api.ts"].hash
 
 	keys := runtimeCacheKeysOnPool(t, te)
 	for _, k := range []string{gonePageKey, goneAPIKey, keepPageKey, keepAPIKey} {

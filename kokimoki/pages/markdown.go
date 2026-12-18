@@ -3,6 +3,7 @@ package pages
 import (
 	"bytes"
 	"fmt"
+	stdhtml "html"
 	"strings"
 
 	"github.com/yuin/goldmark"
@@ -80,10 +81,19 @@ func renderMarkdown(src []byte, assetFn func(string) string) (string, error) {
 			}
 		case *ast.Image:
 			dest := string(node.Destination)
+			if dangerousURL(dest, true) {
+				node.Destination = []byte("#")
+				break
+			}
 			if assetFn != nil && isRelativeAsset(dest) {
 				if rewritten := assetFn(dest); rewritten != dest {
 					node.Destination = []byte(rewritten)
 				}
+			}
+		case *ast.Link:
+			dest := string(node.Destination)
+			if dangerousURL(dest, false) {
+				node.Destination = []byte("#")
 			}
 		}
 		return ast.WalkContinue, nil
@@ -93,6 +103,124 @@ func renderMarkdown(src []byte, assetFn func(string) string) (string, error) {
 		return "", err
 	}
 	return buf.String(), nil
+}
+
+// spliceMarkdownEscapes replaces template escape placeholders in rendered
+// HTML with their HTML-escaped values. It never re-runs Markdown or HTML
+// parsing on the values. If a placeholder ended up in a URL attribute (because
+// the template tag was used inside a Markdown link destination or raw HTML
+// attribute) a dangerous URL scheme is neutralised.
+func spliceMarkdownEscapes(htmlOut, prefix string, values []string) string {
+	if len(values) == 0 || !strings.Contains(htmlOut, prefix) {
+		return htmlOut
+	}
+	var b strings.Builder
+	inTag := false
+	quote := byte(0)
+	attrStart := -1
+	urlAttr := false
+	var attrName strings.Builder
+	updateState := func(chunk string) {
+		for i := 0; i < len(chunk); i++ {
+			c := chunk[i]
+			if !inTag {
+				if c == '<' {
+					inTag = true
+					quote = 0
+					attrStart = -1
+					attrName.Reset()
+					urlAttr = false
+				}
+				continue
+			}
+			if c == '>' && quote == 0 {
+				inTag = false
+				attrStart = -1
+				continue
+			}
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+					attrStart = -1
+				}
+				continue
+			}
+			if c == '"' || c == '\'' {
+				quote = c
+				attrStart = i
+				name := strings.ToLower(strings.TrimSpace(attrName.String()))
+				urlAttr = name == "href" || name == "src" || name == "action" || name == "formaction" || name == "xlink:href"
+				attrName.Reset()
+				continue
+			}
+			if c == '=' {
+				continue
+			}
+			if isSpace(c) || c == '/' {
+				if attrStart < 0 {
+					attrName.Reset()
+				}
+				continue
+			}
+			if attrStart < 0 {
+				attrName.WriteByte(c)
+			}
+		}
+	}
+	pos := 0
+	for {
+		idx := strings.Index(htmlOut[pos:], prefix)
+		if idx < 0 {
+			updateState(htmlOut[pos:])
+			b.WriteString(htmlOut[pos:])
+			break
+		}
+		idx += pos
+		updateState(htmlOut[pos:idx])
+		b.WriteString(htmlOut[pos:idx])
+		j := idx + len(prefix)
+		num := 0
+		digits := 0
+		for j < len(htmlOut) && htmlOut[j] >= '0' && htmlOut[j] <= '9' {
+			num = num*10 + int(htmlOut[j]-'0')
+			j++
+			digits++
+		}
+		if j >= len(htmlOut) || htmlOut[j] != 'X' || digits == 0 || num >= len(values) {
+			b.WriteString(htmlOut[idx : idx+len(prefix)])
+			pos = idx + len(prefix)
+			continue
+		}
+		j++
+		val := values[num]
+		if inTag && quote != 0 && urlAttr && dangerousURL(val, false) {
+			val = "#"
+		}
+		b.WriteString(val)
+		pos = j
+	}
+	return b.String()
+}
+
+func dangerousURL(dest string, isImage bool) bool {
+	s := stdhtml.UnescapeString(strings.TrimSpace(dest))
+	var b strings.Builder
+	for _, r := range s {
+		if r > 0x20 && r != 0x7f {
+			b.WriteRune(r)
+		}
+	}
+	lower := strings.ToLower(b.String())
+	if strings.HasPrefix(lower, "javascript:") || strings.HasPrefix(lower, "vbscript:") {
+		return true
+	}
+	if strings.HasPrefix(lower, "data:") {
+		if isImage && strings.HasPrefix(lower, "data:image/") {
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 func isRelativeAsset(dest string) bool {

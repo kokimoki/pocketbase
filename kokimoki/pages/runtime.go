@@ -11,6 +11,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -27,6 +28,36 @@ type pageResponse struct {
 	fileFS      fs.FS
 	sent        bool
 	skipLayouts bool
+	sealed      atomic.Bool
+}
+
+func (r *pageResponse) clone() *pageResponse {
+	if r == nil {
+		return nil
+	}
+	c := &pageResponse{
+		status:      r.status,
+		headers:     http.Header{},
+		body:        r.body,
+		fileRel:     r.fileRel,
+		fileFS:      r.fileFS,
+		sent:        r.sent,
+		skipLayouts: r.skipLayouts,
+	}
+	for k, vals := range r.headers {
+		c.headers[k] = append([]string(nil), vals...)
+	}
+	if len(r.cookies) > 0 {
+		c.cookies = make([]*http.Cookie, len(r.cookies))
+		for i, ck := range r.cookies {
+			if ck == nil {
+				continue
+			}
+			cp := *ck
+			c.cookies[i] = &cp
+		}
+	}
+	return c
 }
 
 func newPageResponse() *pageResponse {
@@ -80,7 +111,7 @@ type pageRuntime struct {
 	dataVal   goja.Value
 	resObj    *goja.Object
 	reqObj    *goja.Object
-	paramsObj goja.Object
+	paramsObj *goja.Object
 
 	metaMap map[string]goja.Value
 
@@ -100,6 +131,7 @@ type pageRuntime struct {
 
 	reqBodyLoaded     bool
 	reqBodyVal        goja.Value
+	reqBodyErr        goja.Value
 	httpCookiesLoaded bool
 	httpCookies       map[string]string
 	abortError        *pageError
@@ -107,10 +139,33 @@ type pageRuntime struct {
 
 func (rt *pageRuntime) resp() *pageResponse { return rt.state.resp }
 
+func (rt *pageRuntime) writableResp() *pageResponse {
+	r := rt.resp()
+	if r == nil || r.sealed.Load() {
+		panic(rt.vm.NewTypeError("pages: ctx.res is no longer usable after the request completed"))
+	}
+	return r
+}
+
+func validHTTPStatus(s int) bool { return s >= 100 && s <= 999 }
+
 func (rt *pageRuntime) clearInterrupt() {
 	if rt.vm != nil {
 		rt.vm.ClearInterrupt()
 	}
+}
+
+func (rt *pageRuntime) requestScheme() string {
+	if rt.p != nil && rt.p.cfg.Scheme != nil && rt.state != nil && rt.state.e != nil && rt.state.e.Request != nil {
+		if s := strings.ToLower(strings.TrimSpace(rt.p.cfg.Scheme(rt.state.e.Request))); s != "" {
+			s = strings.TrimSuffix(s, "://")
+			return s
+		}
+	}
+	if rt.state != nil && rt.state.e != nil && rt.state.e.IsTLS() {
+		return "https"
+	}
+	return "http"
 }
 
 // executeRequest runs a matched page/endpoint route inside a borrowed runtime.
@@ -346,14 +401,6 @@ func (rt *pageRuntime) runEndpoint() error {
 	if !ok {
 		return newPageError(500, fmt.Sprintf("%s must export an object", code.file), code.file, 0)
 	}
-	if loadVal := getExport(obj, "load"); loadVal != nil {
-		if err := rt.callHandler(loadVal, code, "load"); err != nil {
-			return err
-		}
-	}
-	if rt.resp().sent {
-		return nil
-	}
 	method := strings.ToLower(rt.state.e.Request.Method)
 	if method == "head" {
 		method = "get"
@@ -364,6 +411,14 @@ func (rt *pageRuntime) runEndpoint() error {
 		allow := strings.Join(methods, ", ")
 		rt.resp().headers.Set("Allow", allow)
 		return newPageError(405, "Method Not Allowed", rt.state.route.file, 0)
+	}
+	if loadVal := getExport(obj, "load"); loadVal != nil {
+		if err := rt.callHandler(loadVal, code, "load"); err != nil {
+			return err
+		}
+	}
+	if rt.resp().sent {
+		return nil
 	}
 	if err := rt.callHandler(handlerVal, code, method); err != nil {
 		return err
@@ -400,7 +455,32 @@ func (rt *pageRuntime) applyFrontMatter(fm map[string]any) {
 		return
 	}
 	for k, v := range fm {
-		rt.metaMap[k] = rt.vm.ToValue(normalizeYAMLValue(v))
+		// Front matter is the default: values set in code/middleware win.
+		if _, exists := rt.metaMap[k]; exists {
+			continue
+		}
+		// Each request gets its own copy so JS mutations never leak across
+		// runtimes.
+		rt.metaMap[k] = rt.vm.ToValue(deepCopyJSONValue(v))
+	}
+}
+
+func deepCopyJSONValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, vv := range x {
+			out[k] = deepCopyJSONValue(vv)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, vv := range x {
+			out[i] = deepCopyJSONValue(vv)
+		}
+		return out
+	default:
+		return v
 	}
 }
 
@@ -410,6 +490,12 @@ func normalizeYAMLValue(v any) any {
 		out := make(map[string]any, len(x))
 		for k, vv := range x {
 			out[k] = normalizeYAMLValue(vv)
+		}
+		return out
+	case map[any]any:
+		out := make(map[string]any, len(x))
+		for k, vv := range x {
+			out[fmt.Sprint(k)] = normalizeYAMLValue(vv)
 		}
 		return out
 	case []any:
@@ -429,7 +515,7 @@ func normalizeYAMLValue(v any) any {
 func (rt *pageRuntime) initContext(vm *goja.Runtime) {
 	rt.dataObj = vm.NewObject()
 	rt.dataVal = rt.dataObj
-	rt.paramsObj = *vm.NewObject()
+	rt.paramsObj = vm.NewObject()
 	for k, v := range rt.state.params {
 		rt.paramsObj.Set(k, v)
 	}
@@ -469,7 +555,7 @@ func (rt *pageRuntime) initContext(vm *goja.Runtime) {
 	}
 	ctx.Set("app", appVal)
 	ctx.Set("data", rt.dataVal)
-	ctx.Set("params", &rt.paramsObj)
+	ctx.Set("params", rt.paramsObj)
 	ctx.Set("route", routeObj)
 	ctx.Set("req", rt.reqObj)
 	ctx.Set("res", rt.resObj)
@@ -594,12 +680,24 @@ func (rt *pageRuntime) initContext(vm *goja.Runtime) {
 	storeFn := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		name := call.Argument(0).String()
 		if len(call.Arguments) >= 2 {
-			rt.p.app.Store().Set(name, call.Argument(1).Export())
+			stored, err := rt.storeJSONValue(call.Argument(1))
+			if err != nil {
+				panic(rt.vm.NewTypeError("ctx.store: value is not JSON-serialisable: %v", err))
+			}
+			rt.p.app.Store().Set(name, stored)
 			return call.Argument(1)
 		}
 		v, ok := rt.p.app.Store().GetOk(name)
 		if !ok || v == nil {
 			return goja.Undefined()
+		}
+		// Store a JSON round-trip only: return a fresh copy each time so JS
+		// cannot retain or mutate Go/runtime state.
+		if raw, err := json.Marshal(v); err == nil {
+			var cp any
+			if json.Unmarshal(raw, &cp) == nil {
+				return vm.ToValue(cp)
+			}
 		}
 		return vm.ToValue(v)
 	})
@@ -643,6 +741,96 @@ func (rt *pageRuntime) initContext(vm *goja.Runtime) {
 	ctx.Set("pagesDir", "")
 }
 
+func (rt *pageRuntime) storeJSONValue(v goja.Value) (any, error) {
+	val, present, err := rt.toJSONCompatible(v, map[*goja.Object]bool{})
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		return nil, errors.New("undefined")
+	}
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return nil, err
+	}
+	var out any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (rt *pageRuntime) toJSONCompatible(v goja.Value, stack map[*goja.Object]bool) (any, bool, error) {
+	if v == nil || goja.IsUndefined(v) {
+		return nil, false, nil
+	}
+	if goja.IsNull(v) {
+		return nil, true, nil
+	}
+	obj, isObj := v.(*goja.Object)
+	if !isObj {
+		ex := v.Export()
+		switch x := ex.(type) {
+		case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, nil:
+			return x, true, nil
+		default:
+			_ = x
+			return nil, false, fmt.Errorf("unsupported type %T", ex)
+		}
+	}
+	if _, isFn := goja.AssertFunction(v); isFn {
+		return nil, false, errors.New("functions cannot be stored")
+	}
+	if stack[obj] {
+		return nil, false, errors.New("circular reference")
+	}
+	stack[obj] = true
+	defer delete(stack, obj)
+	class := obj.ClassName()
+	switch class {
+	case "Array":
+		n := int(obj.Get("length").ToInteger())
+		out := make([]any, n)
+		for i := 0; i < n; i++ {
+			item, present, err := rt.toJSONCompatible(obj.Get(itoa(int64(i))), stack)
+			if err != nil {
+				return nil, false, err
+			}
+			if present {
+				out[i] = item
+			}
+		}
+		return out, true, nil
+	case "Date":
+		toJSON := obj.Get("toJSON")
+		if fn, ok := goja.AssertFunction(toJSON); ok {
+			res, err := fn(obj)
+			if err != nil {
+				return nil, false, err
+			}
+			if res == nil || goja.IsUndefined(res) || goja.IsNull(res) {
+				return nil, false, nil
+			}
+			return res.String(), true, nil
+		}
+		return nil, false, errors.New("invalid Date")
+	case "Promise":
+		return nil, false, errors.New("Promises cannot be stored")
+	}
+	out := map[string]any{}
+	for _, k := range obj.Keys() {
+		item, present, err := rt.toJSONCompatible(obj.Get(k), stack)
+		if err != nil {
+			return nil, false, err
+		}
+		if !present {
+			continue
+		}
+		out[k] = item
+	}
+	return out, true, nil
+}
+
 func (rt *pageRuntime) logArg(v goja.Value) string {
 	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
 		return ""
@@ -671,10 +859,7 @@ func (rt *pageRuntime) buildReqObj(vm *goja.Runtime) {
 	r := e.Request
 	req.Set("method", r.Method)
 	urlObj := vm.NewObject()
-	scheme := "http"
-	if e.IsTLS() {
-		scheme = "https"
-	}
+	scheme := rt.requestScheme()
 	origin := scheme + "://" + r.Host
 	search := ""
 	if r.URL.RawQuery != "" {
@@ -764,14 +949,19 @@ func (rt *pageRuntime) buildReqObj(vm *goja.Runtime) {
 	}))
 
 	req.Set("body", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if rt.reqBodyErr != nil {
+			panic(rt.reqBodyErr)
+		}
 		if rt.reqBodyLoaded {
 			return rt.reqBodyVal
 		}
-		rt.reqBodyLoaded = true
 		val, err := rt.parseRequestBody()
 		if err != nil {
-			panic(rt.vm.NewTypeError("ctx.req.body(): %s", err.Error()))
+			pe := &pageError{status: 400, message: fmt.Sprintf("ctx.req.body(): %s", err.Error())}
+			rt.reqBodyErr = rt.toJSThrowable(pe)
+			panic(rt.reqBodyErr)
 		}
+		rt.reqBodyLoaded = true
 		rt.reqBodyVal = val
 		return val
 	}))
@@ -877,10 +1067,14 @@ func (rt *pageRuntime) parseRequestBody() (goja.Value, error) {
 func (rt *pageRuntime) buildResObj(vm *goja.Runtime) {
 	res := vm.NewObject()
 	rt.resObj = res
-	resp := func() *pageResponse { return rt.resp() }
+	resp := func() *pageResponse { return rt.writableResp() }
 
 	res.Set("status", vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		resp().status = int(call.Argument(0).ToInteger())
+		st := int(call.Argument(0).ToInteger())
+		if !validHTTPStatus(st) {
+			panic(rt.vm.NewTypeError("ctx.res.status: status must be between 100 and 999"))
+		}
+		resp().status = st
 		return res
 	}))
 	res.Set("header", vm.ToValue(func(call goja.FunctionCall) goja.Value {
@@ -903,6 +1097,9 @@ func (rt *pageRuntime) buildResObj(vm *goja.Runtime) {
 	res.Set("clearCookie", vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		name := call.Argument(0).String()
 		c := &http.Cookie{Name: name, Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: -1, Expires: time.Unix(0, 0)}
+		if rt.requestScheme() == "https" {
+			c.Secure = true
+		}
 		if len(call.Arguments) > 1 {
 			rt.applyCookieOptions(c, call.Argument(1))
 		}
@@ -940,6 +1137,9 @@ func (rt *pageRuntime) buildResObj(vm *goja.Runtime) {
 	}))
 	res.Set("json", vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		status, data := statusAndData(call, rt.defaultStatus())
+		if !validHTTPStatus(status) {
+			panic(rt.vm.NewTypeError("ctx.res.json: status must be between 100 and 999"))
+		}
 		s, err := rt.jsonStringify(data)
 		if err != nil {
 			s = "null"
@@ -954,6 +1154,9 @@ func (rt *pageRuntime) buildResObj(vm *goja.Runtime) {
 	}))
 	res.Set("html", vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		status, data := statusAndData(call, rt.defaultStatus())
+		if !validHTTPStatus(status) {
+			panic(rt.vm.NewTypeError("ctx.res.html: status must be between 100 and 999"))
+		}
 		s := ""
 		if data != nil && !goja.IsUndefined(data) && !goja.IsNull(data) {
 			s = data.String()
@@ -968,6 +1171,9 @@ func (rt *pageRuntime) buildResObj(vm *goja.Runtime) {
 	}))
 	res.Set("text", vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		status, data := statusAndData(call, rt.defaultStatus())
+		if !validHTTPStatus(status) {
+			panic(rt.vm.NewTypeError("ctx.res.text: status must be between 100 and 999"))
+		}
 		s := ""
 		if data != nil && !goja.IsUndefined(data) && !goja.IsNull(data) {
 			s = data.String()
@@ -1066,13 +1272,14 @@ func (rt *pageRuntime) setCookieFromJS(call goja.FunctionCall) {
 		}
 	}
 	c := &http.Cookie{Name: name, Value: encodeURIComponent(raw), Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode}
-	if rt.state.e != nil && rt.state.e.IsTLS() {
+	if rt.requestScheme() == "https" {
 		c.Secure = true
 	}
 	if len(call.Arguments) > 2 {
 		rt.applyCookieOptions(c, call.Argument(2))
 	}
-	rt.resp().cookies = append(rt.resp().cookies, c)
+	r := rt.writableResp()
+	r.cookies = append(r.cookies, c)
 }
 
 func (rt *pageRuntime) applyCookieOptions(c *http.Cookie, optVal goja.Value) {
@@ -1248,6 +1455,75 @@ func (rt *pageRuntime) toJSThrowable(err error) goja.Value {
 	return newJSErrorObj(rt.vm, 500, err.Error(), "", 0)
 }
 
+func safeGetProperty(vm *goja.Runtime, obj *goja.Object, name string) (v goja.Value, ok bool) {
+	if vm == nil || obj == nil {
+		return nil, false
+	}
+	ex := vm.Try(func() {
+		v = obj.Get(name)
+		ok = v != nil && !goja.IsUndefined(v) && !goja.IsNull(v)
+	})
+	if ex != nil {
+		return nil, false
+	}
+	return v, ok
+}
+
+func safeGetString(vm *goja.Runtime, obj *goja.Object, name string) (s string, ok bool) {
+	v, present := safeGetProperty(vm, obj, name)
+	if !present {
+		return "", false
+	}
+	var out string
+	if ex := vm.Try(func() { out = v.String() }); ex != nil {
+		return "", false
+	}
+	return out, true
+}
+
+func safeGetBool(vm *goja.Runtime, obj *goja.Object, name string) (b bool, ok bool) {
+	v, present := safeGetProperty(vm, obj, name)
+	if !present {
+		return false, false
+	}
+	var out bool
+	if ex := vm.Try(func() { out = v.ToBoolean() }); ex != nil {
+		return false, false
+	}
+	return out, true
+}
+
+func safeGetInt(vm *goja.Runtime, obj *goja.Object, name string) (n int, ok bool) {
+	v, present := safeGetProperty(vm, obj, name)
+	if !present {
+		return 0, false
+	}
+	var out int64
+	if ex := vm.Try(func() { out = v.ToInteger() }); ex != nil {
+		return 0, false
+	}
+	return int(out), true
+}
+
+func safeValueString(vm *goja.Runtime, v goja.Value) (s string) {
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return ""
+	}
+	if vm == nil {
+		defer func() {
+			if recover() != nil {
+				s = ""
+			}
+		}()
+		return v.String()
+	}
+	var out string
+	if ex := vm.Try(func() { out = v.String() }); ex != nil {
+		return ""
+	}
+	return out
+}
+
 func (rt *pageRuntime) toPageError(err error) *pageError {
 	if err == nil {
 		return nil
@@ -1263,31 +1539,31 @@ func (rt *pageRuntime) toPageError(err error) *pageError {
 		v := ex.Value()
 		pe := &pageError{status: 500, cause: err}
 		if obj, ok := v.(*goja.Object); ok {
-			if marker := obj.Get("__pagesError"); marker != nil && marker.ToBoolean() {
-				if sv := obj.Get("status"); sv != nil {
-					pe.status = int(sv.ToInteger())
+			if marker, _ := safeGetBool(rt.vm, obj, "__pagesError"); marker {
+				if n, ok := safeGetInt(rt.vm, obj, "status"); ok {
+					pe.status = n
 				}
-				if mv := obj.Get("message"); mv != nil && !goja.IsUndefined(mv) {
-					pe.message = mv.String()
+				if s, ok := safeGetString(rt.vm, obj, "message"); ok {
+					pe.message = s
 				}
-				if fv := obj.Get("file"); fv != nil && !goja.IsUndefined(fv) {
-					pe.file = fv.String()
+				if s, ok := safeGetString(rt.vm, obj, "file"); ok {
+					pe.file = s
 				}
-				if lv := obj.Get("line"); lv != nil && !goja.IsUndefined(lv) {
-					pe.line = int(lv.ToInteger())
+				if n, ok := safeGetInt(rt.vm, obj, "line"); ok {
+					pe.line = n
 				}
 				if pe.message == "" {
-					pe.message = ex.String()
+					pe.message = ex.Error()
 				}
 				return pe
 			}
-			if mv := obj.Get("message"); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
-				pe.message = mv.String()
+			if s, ok := safeGetString(rt.vm, obj, "message"); ok && s != "" {
+				pe.message = s
 			} else {
-				pe.message = v.String()
+				pe.message = safeValueString(rt.vm, v)
 			}
 		} else if v != nil && !goja.IsUndefined(v) {
-			pe.message = v.String()
+			pe.message = safeValueString(rt.vm, v)
 		} else {
 			pe.message = ex.Error()
 		}
@@ -1340,9 +1616,6 @@ func (rt *pageRuntime) renderTemplate(tmpl *compiledTemplate, inner string) (str
 	if tmpl.program == nil {
 		return "", newPageError(500, "template was not compiled", tmpl.file, 0)
 	}
-	if tmpl.isMarkdown && len(tmpl.frontMatter) > 0 {
-		rt.applyFrontMatter(tmpl.frontMatter)
-	}
 	tmplFn, err := rt.getTemplateFunc(tmpl)
 	if err != nil {
 		return "", err
@@ -1353,7 +1626,7 @@ func (rt *pageRuntime) renderTemplate(tmpl *compiledTemplate, inner string) (str
 	scope := vm.NewObject()
 	scope.Set("ctx", rt.ctxVal)
 	scope.Set("data", rt.dataVal)
-	scope.Set("params", &rt.paramsObj)
+	scope.Set("params", rt.paramsObj)
 
 	includeFn := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		name := call.Argument(0).String()
@@ -1402,6 +1675,16 @@ func (rt *pageRuntime) renderTemplate(tmpl *compiledTemplate, inner string) (str
 		}
 	}
 
+	markdownMode := tmpl.isMarkdown
+	mdNonce := mdPlaceholderSeq.Add(1)
+	mdPrefix := fmt.Sprintf("PAGESESC%dX", mdNonce)
+	var mdValues []string
+	nextPlaceholder := func(val string) string {
+		token := fmt.Sprintf("%s%dX", mdPrefix, len(mdValues))
+		mdValues = append(mdValues, val)
+		return token
+	}
+
 	emit := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		if len(rt.buffers) == 0 {
 			return goja.Undefined()
@@ -1422,7 +1705,11 @@ func (rt *pageRuntime) renderTemplate(tmpl *compiledTemplate, inner string) (str
 		if isThenable(v) {
 			panic(vm.NewTypeError("pages are synchronous on this platform: template printed a Promise"))
 		}
-		return vm.ToValue(escapeHTML(v.String()))
+		escaped := escapeHTML(v.String())
+		if markdownMode {
+			return vm.ToValue(nextPlaceholder(escaped))
+		}
+		return vm.ToValue(escaped)
 	})
 	raw := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		v := call.Argument(0)
@@ -1459,7 +1746,7 @@ func (rt *pageRuntime) renderTemplate(tmpl *compiledTemplate, inner string) (str
 		if err != nil {
 			return "", newPageError(500, fmt.Sprintf("%s: markdown: %v", tmpl.file, err), tmpl.file, 0)
 		}
-		out = htmlOut
+		out = spliceMarkdownEscapes(htmlOut, mdPrefix, mdValues)
 	}
 	return out, nil
 }
@@ -1596,7 +1883,7 @@ func containsPrivateSegment(p string) bool {
 
 func (rt *pageRuntime) getTemplateFunc(tmpl *compiledTemplate) (goja.Callable, error) {
 	cache := rt.cache()
-	key := "tpl:" + tmpl.hash
+	key := "tpl:" + tmpl.file + "|" + tmpl.hash
 	if v, ok := cache.get(key, tmpl.hash); ok {
 		if fn, ok := goja.AssertFunction(v); ok {
 			return fn, nil
@@ -1625,7 +1912,7 @@ func (rt *pageRuntime) getCodeModule(code *compiledCode) (goja.Value, error) {
 		return nil, newPageError(500, "code was not compiled", code.file, 0)
 	}
 	cache := rt.cache()
-	key := "mod:" + code.hash
+	key := "mod:" + code.file + "|" + code.hash
 	if v, ok := cache.get(key, code.hash); ok {
 		return v, nil
 	}
@@ -1646,12 +1933,16 @@ func (rt *pageRuntime) getCodeModule(code *compiledCode) (goja.Value, error) {
 	exports := rt.vm.NewObject()
 	module := rt.vm.NewObject()
 	module.Set("exports", exports)
+	// Register the partial exports before evaluating the module so circular
+	// require() sees the in-progress exports object (Node semantics).
+	cache.setModule(key, code.hash, module, exports)
 	requireFn := rt.vm.ToValue(rt.makeRequire(code.file))
 	_, callErr := wrapper(goja.Undefined(),
 		exports, module, requireFn,
 		rt.vm.ToValue(code.file), rt.vm.ToValue(path.Dir(code.file)),
 	)
 	if callErr != nil {
+		cache.del(key)
 		return nil, rt.toPageError(callErr)
 	}
 	result := module.Get("exports")
@@ -1945,14 +2236,16 @@ func (rt *pageRuntime) lookupResolve(name string) (string, bool) {
 // Runtime cache
 
 type cachedValue struct {
-	hash string
-	val  goja.Value
+	hash   string
+	val    goja.Value
+	module *goja.Object
 }
 
 type runtimeCache struct {
 	mu      sync.Mutex
 	entries map[string]cachedValue
 	table   *routeTable
+	gen     uint64
 }
 
 func newRuntimeCache() *runtimeCache {
@@ -1966,6 +2259,11 @@ func (c *runtimeCache) get(key, hash string) (goja.Value, bool) {
 	if !ok || v.hash != hash {
 		return nil, false
 	}
+	if v.module != nil {
+		if ex := v.module.Get("exports"); ex != nil && !goja.IsUndefined(ex) {
+			return ex, true
+		}
+	}
 	return v.val, true
 }
 
@@ -1975,19 +2273,31 @@ func (c *runtimeCache) set(key, hash string, v goja.Value) {
 	c.mu.Unlock()
 }
 
+func (c *runtimeCache) setModule(key, hash string, module, exports *goja.Object) {
+	c.mu.Lock()
+	c.entries[key] = cachedValue{hash: hash, module: module, val: exports}
+	c.mu.Unlock()
+}
+
+func (c *runtimeCache) del(key string) {
+	c.mu.Lock()
+	delete(c.entries, key)
+	c.mu.Unlock()
+}
+
 func (c *runtimeCache) useTable(table *routeTable) *runtimeCache {
 	c.mu.Lock()
-	if c.table != table {
+	var gen uint64
+	if table != nil {
+		gen = table.gen
+	}
+	if c.table != table || c.gen != gen {
 		c.table = table
-		var valid map[string]struct{}
-		if table != nil {
-			valid = table.hashes
-		}
-		for k, v := range c.entries {
-			if _, ok := valid[v.hash]; !ok {
-				delete(c.entries, k)
-			}
-		}
+		c.gen = gen
+		// A cache from another table generation is dropped whole: an
+		// unchanged module may hold exports captured from an old version of
+		// a module it required.
+		c.entries = map[string]cachedValue{}
 	}
 	c.mu.Unlock()
 	return c
@@ -1997,6 +2307,8 @@ func (c *runtimeCache) useTable(table *routeTable) *runtimeCache {
 // runtime's global object. It is a non-writable, non-enumerable,
 // non-configurable data property holding a Go-backed *runtimeCache object.
 const runtimeCacheProperty = "__pagesRuntimeCache"
+
+var mdPlaceholderSeq atomic.Uint64
 
 // lookupRuntimeCache returns the per-runtime cache stored on vm, if any.
 func lookupRuntimeCache(vm *goja.Runtime) *runtimeCache {

@@ -76,8 +76,6 @@ type Pages struct {
 	runMu sync.RWMutex
 	run   func(func(*goja.Runtime) error) error
 
-	caches *runtimeCacheStore
-
 	lazyMu    sync.Mutex
 	lazyCodes map[string]*compiledCode
 
@@ -101,7 +99,6 @@ func New(app core.App, cfg Config) (*Pages, error) {
 		app:       app,
 		cfg:       cfg,
 		logger:    logger,
-		caches:    newRuntimeCacheStore(),
 		lazyCodes: map[string]*compiledCode{},
 	}
 	if cfg.FS == nil {
@@ -162,7 +159,7 @@ func (p *Pages) Reload() error {
 		return err
 	}
 	p.table.Store(table)
-	p.caches.prune(table.hashes)
+	// Per-runtime caches prune stale entries lazily when each runtime is next used.
 	p.lazyMu.Lock()
 	p.lazyCodes = map[string]*compiledCode{}
 	p.lazyMu.Unlock()

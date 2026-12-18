@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"weak"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/filesystem"
@@ -1596,7 +1595,7 @@ func containsPrivateSegment(p string) bool {
 }
 
 func (rt *pageRuntime) getTemplateFunc(tmpl *compiledTemplate) (goja.Callable, error) {
-	cache := rt.p.caches.get(rt.vm)
+	cache := rt.cache()
 	key := "tpl:" + tmpl.hash
 	if v, ok := cache.get(key, tmpl.hash); ok {
 		if fn, ok := goja.AssertFunction(v); ok {
@@ -1625,7 +1624,7 @@ func (rt *pageRuntime) getCodeModule(code *compiledCode) (goja.Value, error) {
 	if code.program == nil {
 		return nil, newPageError(500, "code was not compiled", code.file, 0)
 	}
-	cache := rt.p.caches.get(rt.vm)
+	cache := rt.cache()
 	key := "mod:" + code.hash
 	if v, ok := cache.get(key, code.hash); ok {
 		return v, nil
@@ -1953,6 +1952,7 @@ type cachedValue struct {
 type runtimeCache struct {
 	mu      sync.Mutex
 	entries map[string]cachedValue
+	table   *routeTable
 }
 
 func newRuntimeCache() *runtimeCache {
@@ -1975,47 +1975,76 @@ func (c *runtimeCache) set(key, hash string, v goja.Value) {
 	c.mu.Unlock()
 }
 
-func (c *runtimeCache) prune(valid map[string]struct{}) {
+func (c *runtimeCache) useTable(table *routeTable) *runtimeCache {
 	c.mu.Lock()
-	for k, v := range c.entries {
-		if _, ok := valid[v.hash]; !ok {
-			delete(c.entries, k)
+	if c.table != table {
+		c.table = table
+		var valid map[string]struct{}
+		if table != nil {
+			valid = table.hashes
+		}
+		for k, v := range c.entries {
+			if _, ok := valid[v.hash]; !ok {
+				delete(c.entries, k)
+			}
 		}
 	}
 	c.mu.Unlock()
-}
-
-// runtimeCacheStore holds a cache per goja runtime weakly so overflow
-// runtimes can be garbage collected.
-type runtimeCacheStore struct {
-	mu sync.Mutex
-	m  map[weak.Pointer[goja.Runtime]]*runtimeCache
-}
-
-func newRuntimeCacheStore() *runtimeCacheStore {
-	return &runtimeCacheStore{m: map[weak.Pointer[goja.Runtime]]*runtimeCache{}}
-}
-
-func (s *runtimeCacheStore) get(vm *goja.Runtime) *runtimeCache {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	wp := weak.Make(vm)
-	if c, ok := s.m[wp]; ok {
-		return c
-	}
-	c := newRuntimeCache()
-	s.m[wp] = c
 	return c
 }
 
-func (s *runtimeCacheStore) prune(valid map[string]struct{}) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for wp, c := range s.m {
-		if wp.Value() == nil {
-			delete(s.m, wp)
-			continue
-		}
-		c.prune(valid)
+// runtimeCacheProperty is the single hidden property Pages installs on a
+// runtime's global object. It is a non-writable, non-enumerable,
+// non-configurable data property holding a Go-backed *runtimeCache object.
+const runtimeCacheProperty = "__pagesRuntimeCache"
+
+// lookupRuntimeCache returns the per-runtime cache stored on vm, if any.
+func lookupRuntimeCache(vm *goja.Runtime) *runtimeCache {
+	if vm == nil {
+		return nil
 	}
+	global := vm.GlobalObject()
+	if global == nil {
+		return nil
+	}
+	v := global.Get(runtimeCacheProperty)
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return nil
+	}
+	obj, ok := v.(*goja.Object)
+	if !ok {
+		return nil
+	}
+	c, _ := obj.Export().(*runtimeCache)
+	return c
+}
+
+// getRuntimeCache returns the cache belonging to vm, creating and storing it on
+// vm itself on first use. No Go-level map references runtimes or their cached
+// goja values, so a discarded one-off runtime is collected with its cache.
+func getRuntimeCache(vm *goja.Runtime) *runtimeCache {
+	if c := lookupRuntimeCache(vm); c != nil {
+		return c
+	}
+	c := newRuntimeCache()
+	global := vm.GlobalObject()
+	if global == nil {
+		return c
+	}
+	if err := global.DefineDataProperty(
+		runtimeCacheProperty,
+		vm.ToValue(c),
+		goja.FLAG_FALSE, // writable
+		goja.FLAG_FALSE, // configurable
+		goja.FLAG_FALSE, // enumerable
+	); err != nil {
+		// A hook already defined an incompatible property with our reserved
+		// name; keep the cache request-scoped rather than leaking Go state.
+		return c
+	}
+	return c
+}
+
+func (rt *pageRuntime) cache() *runtimeCache {
+	return getRuntimeCache(rt.vm).useTable(rt.state.table)
 }

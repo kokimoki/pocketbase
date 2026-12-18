@@ -127,6 +127,29 @@ func TestRuntimeHygieneNoNewGlobals(t *testing.T) {
 	if before != after {
 		t.Fatalf("globals changed:\nbefore=%s\nafter=%s", before, after)
 	}
+	// The only non-enumerable state Pages adds is one hidden, immutable
+	// data property holding the runtime's Go-backed cache object.
+	err = run(func(vm *goja.Runtime) error {
+		script := `(function () {
+			var d = Object.getOwnPropertyDescriptor(globalThis, "` + runtimeCacheProperty + `");
+			if (!d || d.enumerable || d.configurable || d.writable || typeof d.value !== "object" || d.value === null) return false;
+			for (var k in globalThis) {
+				if (k === "` + runtimeCacheProperty + `") return false;
+			}
+			return true;
+		})()`
+		v, err := vm.RunString(script)
+		if err != nil {
+			return err
+		}
+		if !v.ToBoolean() {
+			return errors.New("runtime cache property missing or not hidden/immutable")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestConcurrencyOverflowRuntimes(t *testing.T) {

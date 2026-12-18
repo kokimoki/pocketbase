@@ -64,6 +64,16 @@ type Config struct {
 	// attach custom Go variables and functions.
 	OnInit func(vm *goja.Runtime)
 
+	// kokimoki: 246
+	// OnExecutors is an optional function that will be called once the
+	// hooks executors pool is created, allowing other Go packages to run
+	// code on the same prewarmed runtimes that are used for the JS hooks.
+	//
+	// The provided run function borrows an executor from the pool (or creates
+	// a one-off runtime when all are busy), invokes call with it and returns it
+	// to the pool. The runtime must not be used after call returns.
+	OnExecutors func(run func(call func(vm *goja.Runtime) error) error)
+
 	// HooksWatch enables auto app restarts when a JS app hook file changes.
 	//
 	// Note that currently the application cannot be automatically restarted on Windows
@@ -286,7 +296,7 @@ func (p *plugin) registerHooks() error {
 		}
 	}
 
-	if len(files) == 0 {
+	if len(files) == 0 && p.config.OnExecutors == nil {
 		// no need to register the vms since there are no entrypoint files anyway
 		return nil
 	}
@@ -345,6 +355,11 @@ func (p *plugin) registerHooks() error {
 	hooksBinds(p.app, loader, executors)
 	cronBinds(p.app, loader, executors)
 	routerBinds(p.app, loader, executors)
+
+	// kokimoki: 246
+	if p.config.OnExecutors != nil {
+		p.config.OnExecutors(executors.run)
+	}
 
 	for file, content := range files {
 		func() {

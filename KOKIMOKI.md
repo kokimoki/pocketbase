@@ -33,6 +33,12 @@ own fix, the patch is dropped. Product and hosting logic does not go into this t
 
 At a base tag (`-kokimoki.1`) a branch carries no patches.
 
+## Patches on this branch
+
+- `plugins/jsvm`: `jsvm.Config.OnExecutors` lets another Go package run code on the hook
+  runtimes, with the same bindings and `OnInit`, also when an app has no hook files. An extension
+  point for packages outside this tree. Proposed upstream: not yet. Since `v0.43.1-kokimoki.2`.
+
 ## Security fixes
 
 Upstream patches its newest minor line. kokimoki's goal is that every line listed above gets

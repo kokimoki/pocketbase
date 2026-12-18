@@ -48,11 +48,11 @@ As a Go library, the module path is upstream's, so a project selects this distri
 
 ```
 require (
-    ganigeorgiev.com/pocketbase/pocketbase v0.43.1
-    github.com/kokimoki/pocketbase/kokimoki v0.1.0
+    ganigeorgiev.com/pocketbase/pocketbase v0.43.3
+    github.com/kokimoki/pocketbase/kokimoki v0.2.1
 )
 
-replace ganigeorgiev.com/pocketbase/pocketbase => github.com/kokimoki/pocketbase v0.43.1-kokimoki.2
+replace ganigeorgiev.com/pocketbase/pocketbase => github.com/kokimoki/pocketbase v0.43.3-kokimoki.1
 ```
 
 ## How this repository is kept

@@ -1,0 +1,21 @@
+# kokimoki's CI for this copy of PocketBase: upstream's own tests, unmodified.
+name: kokimoki-ci
+on:
+  push:
+    branches: ["kokimoki/**"]
+    tags: ["v*-kokimoki.*"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # structtag is off because upstream's own test fixture
+      # (tools/router/unmarshal_request_data_test.go) tags an unexported field on purpose.
+      - run: go vet -structtag=false ./...
+      - run: go test ./...

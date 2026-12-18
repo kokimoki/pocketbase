@@ -99,15 +99,23 @@ func TestOverflowOneOffRuntimesAreCollected(t *testing.T) {
 	}
 }
 
+// heapInuseAfterGC returns the live heap after collection. It reads HeapAlloc,
+// not HeapInuse, because spans include fragmentation, and takes the lowest of
+// several readings because other tests in the process allocate at the same
+// time: a real leak raises every reading, noise raises only some.
 func heapInuseAfterGC() uint64 {
-	for i := 0; i < 3; i++ {
+	lowest := ^uint64(0)
+	for i := 0; i < 6; i++ {
 		runtime.GC()
+		time.Sleep(20 * time.Millisecond)
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		if ms.HeapAlloc < lowest {
+			lowest = ms.HeapAlloc
+		}
 	}
-	time.Sleep(10 * time.Millisecond)
-	runtime.GC()
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	return ms.HeapInuse
+	return lowest
 }
 
 func TestOverflowHeapGrowthBounded(t *testing.T) {

@@ -1123,6 +1123,42 @@ func TestFileFieldInterceptTx(t *testing.T) {
 	checkRecordFiles(t, testApp, record, []string{f3.Name, f4.Name})
 }
 
+func TestFileFieldCreateRecordWithManyFileFields(t *testing.T) {
+	testApp, _ := tests.NewTestApp()
+	defer testApp.Cleanup()
+
+	demo1, err := testApp.FindCollectionByNameOrId("demo1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f1, err := filesystem.NewFileFromBytes([]byte("test"), "new1.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f2, err := filesystem.NewFileFromBytes([]byte("test"), "new2.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f3, err := filesystem.NewFileFromBytes([]byte("test"), "new3.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	record := core.NewRecord(demo1)
+	record.Set("file_one", f1)
+	record.Set("file_many", []any{f2, f3})
+
+	err = testApp.Save(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	checkRecordFiles(t, testApp, record, []string{f1.Name, f2.Name, f3.Name})
+}
+
 // -------------------------------------------------------------------
 
 func checkRecordFiles(t *testing.T, testApp core.App, record *core.Record, expectedKeys []string) {

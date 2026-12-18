@@ -1,3 +1,16 @@
+// Package background provides $background.run for PocketBase JSVM hook
+// runtimes: it accepts work that outlives the hook that started it.
+//
+// Accepted calls run on the executor runtime pool, at most MaxConcurrent at
+// once. Calls over the cap wait in a bounded in-memory FIFO queue (MaxQueued)
+// and start when a slot frees; only a full queue refuses the call. Waiting
+// calls hold only their compiled program and serialised JSON data, and are as
+// non-durable as running ones: a restart or shutdown drops them (running calls
+// are interrupted, waiting calls are logged and dropped without starting).
+//
+// MaxLifetime bounds the time a call runs on a runtime, measured from when it
+// starts. Gate observes acceptance and completion of both running and waiting
+// calls. Running reports calls on a runtime and Waiting reports queued calls.
 package background
 
 import (
@@ -26,18 +39,24 @@ const (
 
 // Config controls the background runtime.
 type Config struct {
-	// MaxConcurrent is the maximum number of background calls running at
-	// once. Zero or a negative value means defaultMaxConcurrent.
+	// MaxConcurrent is the maximum number of background calls running on a
+	// runtime at once. Zero or a negative value means defaultMaxConcurrent.
 	MaxConcurrent int
 
-	// MaxLifetime is the maximum time a background call may run before it is
-	// interrupted. Zero or a negative value means defaultMaxLifetime.
+	// MaxQueued is the maximum number of accepted calls that may wait in the
+	// FIFO queue for a free concurrency slot. Zero or a negative value means
+	// no queue: a call over the concurrency cap is refused.
+	MaxQueued int
+
+	// MaxLifetime is the maximum running time of a background call, measured
+	// from when it starts on a runtime, before it is interrupted. Zero or a
+	// negative value means defaultMaxLifetime.
 	MaxLifetime time.Duration
 
-	// Gate lets a host observe and veto starts: Begin is called before a call
-	// starts and returns a function to call when it ends, or an error to
-	// refuse the start (the error message is thrown to the JS caller). It is
-	// optional.
+	// Gate lets a host observe and veto accepted calls: it is called when a
+	// call is accepted (before it starts or waits) and returns a function to
+	// call when the call ends on any path, or an error to refuse acceptance
+	// (the error message is thrown to the JS caller). It is optional.
 	Gate func() (done func(), err error)
 }
 
@@ -47,9 +66,14 @@ type Background struct {
 	app core.App
 	cfg Config
 
+	// acceptMu serialises acceptance so capacity checks and FIFO order stay
+	// consistent across Gate calls (b.mu is not held while Gate runs).
+	acceptMu sync.Mutex
+
 	mu         sync.Mutex
 	run        func(call func(vm *goja.Runtime) error) error
 	running    int
+	queue      []*task
 	terminated bool
 	active     map[*activeCall]struct{}
 }
@@ -60,6 +84,9 @@ type Background struct {
 func New(app core.App, cfg Config) *Background {
 	if cfg.MaxConcurrent <= 0 {
 		cfg.MaxConcurrent = defaultMaxConcurrent
+	}
+	if cfg.MaxQueued < 0 {
+		cfg.MaxQueued = 0
 	}
 	if cfg.MaxLifetime <= 0 {
 		cfg.MaxLifetime = defaultMaxLifetime
@@ -97,17 +124,25 @@ func (b *Background) OnExecutors(run func(call func(vm *goja.Runtime) error) err
 	b.mu.Unlock()
 }
 
-// Running returns the number of background calls that are currently in
-// flight, including ones waiting for an executor runtime.
+// Running returns the number of background calls that are currently running
+// on an executor runtime.
 func (b *Background) Running() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.running
 }
 
+// Waiting returns the number of accepted background calls that are waiting in
+// the FIFO queue for a free concurrency slot.
+func (b *Background) Waiting() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.queue)
+}
+
 // runFromJS validates and serialises the call in the calling runtime, then
-// hands it to a goroutine. Validation and JSON.stringify happen here in the
-// caller so failures are catchable by the calling hook.
+// starts it or appends it to the waiting queue. Validation and JSON.stringify
+// happen here in the caller so failures are catchable by the calling hook.
 func (b *Background) runFromJS(vm *goja.Runtime, call goja.FunctionCall) {
 	fnArg := call.Argument(0)
 	if goja.IsUndefined(fnArg) || goja.IsNull(fnArg) {
@@ -142,48 +177,72 @@ func (b *Background) runFromJS(vm *goja.Runtime, call goja.FunctionCall) {
 		task.hasData = true
 	}
 
-	// Reserve a concurrency slot before calling the host gate so a full app
-	// rejects immediately without observing the gate.
+	b.acceptMu.Lock()
+	defer b.acceptMu.Unlock()
+
+	// Check capacity before calling the host gate so a full app rejects
+	// immediately without observing the gate.
 	b.mu.Lock()
 	if b.terminated {
 		b.mu.Unlock()
 		throwJS(vm, shutdownError)
 	}
-	run := b.run
-	if run == nil {
+	if b.run == nil {
 		b.mu.Unlock()
 		throwJS(vm, "$background.run: background executors are not ready yet")
 	}
-	if b.running >= b.cfg.MaxConcurrent {
-		limit := b.cfg.MaxConcurrent
+	if b.running >= b.cfg.MaxConcurrent && len(b.queue) >= b.cfg.MaxQueued {
+		running := b.running
+		waiting := len(b.queue)
+		maxQueued := b.cfg.MaxQueued
 		b.mu.Unlock()
-		throwJS(vm, fmt.Sprintf("$background.run: %d background calls are already running (the limit for this app)", limit))
+		throwJS(vm, capacityMessage(running, waiting, maxQueued))
 	}
-	b.running++
 	b.mu.Unlock()
 
 	if b.cfg.Gate != nil {
 		done, gateErr := callGate(b.cfg.Gate)
 		if gateErr != nil {
-			b.releaseSlot()
 			throwJS(vm, gateErr.Error())
 		}
 		task.gateDone = done
 	}
 
-	active := &activeCall{}
-
 	b.mu.Lock()
 	if b.terminated {
 		b.mu.Unlock()
-		b.releaseSlot()
 		b.redeemGate(task)
 		throwJS(vm, shutdownError)
 	}
-	b.active[active] = struct{}{}
+	if b.running < b.cfg.MaxConcurrent && len(b.queue) == 0 {
+		active := &activeCall{}
+		b.active[active] = struct{}{}
+		b.running++
+		run := b.run
+		b.mu.Unlock()
+		go b.execute(task, active, run)
+		return
+	}
+	if len(b.queue) < b.cfg.MaxQueued {
+		b.queue = append(b.queue, task)
+		b.mu.Unlock()
+		return
+	}
+	// acceptMu and the finisher's slot handoff make this unreachable, but
+	// keep the refusal consistent if capacity ever disappears here.
+	running := b.running
+	waiting := len(b.queue)
+	maxQueued := b.cfg.MaxQueued
 	b.mu.Unlock()
+	b.redeemGate(task)
+	throwJS(vm, capacityMessage(running, waiting, maxQueued))
+}
 
-	go b.execute(task, active, run)
+func capacityMessage(running, waiting, maxQueued int) string {
+	if maxQueued == 0 {
+		return fmt.Sprintf("$background.run: %d background calls are already running (the limit for this app)", running)
+	}
+	return fmt.Sprintf("$background.run: %d background calls are running and %d are waiting (the limit for this app)", running, waiting)
 }
 
 func (b *Background) execute(task *task, active *activeCall, run func(func(vm *goja.Runtime) error) error) {
@@ -308,23 +367,36 @@ func (b *Background) executeOnVM(vm *goja.Runtime, task *task, active *activeCal
 	return nil
 }
 
-func (b *Background) finish(task *task, active *activeCall) {
+func (b *Background) finish(finished *task, active *activeCall) {
+	var (
+		nextTask   *task
+		nextActive *activeCall
+		run        func(func(vm *goja.Runtime) error) error
+	)
+
 	b.mu.Lock()
 	delete(b.active, active)
 	if b.running > 0 {
 		b.running--
 	}
-	b.mu.Unlock()
-
-	b.redeemGate(task)
-}
-
-func (b *Background) releaseSlot() {
-	b.mu.Lock()
-	if b.running > 0 {
-		b.running--
+	if !b.terminated && len(b.queue) > 0 && b.running < b.cfg.MaxConcurrent {
+		nextTask = b.queue[0]
+		b.queue[0] = nil
+		b.queue = b.queue[1:]
+		if len(b.queue) == 0 {
+			b.queue = nil
+		}
+		nextActive = &activeCall{}
+		b.active[nextActive] = struct{}{}
+		b.running++
+		run = b.run
 	}
 	b.mu.Unlock()
+
+	if nextTask != nil {
+		go b.execute(nextTask, nextActive, run)
+	}
+	b.redeemGate(finished)
 }
 
 func (b *Background) redeemGate(task *task) {
@@ -352,10 +424,16 @@ func (b *Background) shutdown() {
 	for call := range b.active {
 		active = append(active, call)
 	}
+	queued := b.queue
+	b.queue = nil
 	b.mu.Unlock()
 
 	for _, call := range active {
 		call.interrupt(shutdownMessage)
+	}
+	for _, task := range queued {
+		b.logDropped(task.label)
+		b.redeemGate(task)
 	}
 }
 
@@ -519,14 +597,24 @@ func (b *Background) logInterrupted(label, reason string, err error) {
 	b.logError("[background] background call interrupted", label, errors.New(message))
 }
 
+func (b *Background) logDropped(label string) {
+	b.logger().Warn(
+		"[background] background call dropped at shutdown before it started",
+		slog.String("fn", label),
+	)
+}
+
 func (b *Background) logError(msg, label string, err error) {
-	logger := b.app.Logger()
-	if logger == nil {
-		logger = slog.Default()
-	}
-	logger.Error(
+	b.logger().Error(
 		msg,
 		slog.String("fn", label),
 		slog.String("error", err.Error()),
 	)
+}
+
+func (b *Background) logger() *slog.Logger {
+	if logger := b.app.Logger(); logger != nil {
+		return logger
+	}
+	return slog.Default()
 }

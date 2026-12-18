@@ -173,6 +173,13 @@ func waitRunningZero(t *testing.T, bg *Background) {
 	})
 }
 
+func waitIdle(t *testing.T, bg *Background) {
+	t.Helper()
+	waitFor(t, 3*time.Second, "background calls and queue to finish", func() bool {
+		return bg.Running() == 0 && bg.Waiting() == 0
+	})
+}
+
 func numberToInt64(v any) (int64, bool) {
 	switch n := v.(type) {
 	case int64:
@@ -798,4 +805,579 @@ func TestShutdown(t *testing.T) {
 	if got := val.String(); got != "the app is shutting down" {
 		t.Fatalf("Expected shutdown error, got %q", got)
 	}
+}
+
+func TestQueueOrderAndCap(t *testing.T) {
+	type enteredCall struct {
+		tag     string
+		release chan struct{}
+	}
+	entered := make(chan enteredCall, 3)
+	finished := make(chan string, 3)
+	unexpected := make(chan struct{}, 1)
+
+	env := newEnv(t, envOptions{
+		config:   Config{MaxConcurrent: 1, MaxQueued: 2, MaxLifetime: 5 * time.Second},
+		poolSize: 4,
+		hooks: map[string]string{"test.pb.js": `
+			routerAdd("GET", "/first", (e) => {
+				$background.run((data) => {
+					__block(data.tag);
+				}, { tag: "first" });
+				return e.string(200, "started");
+			});
+			routerAdd("GET", "/second", (e) => {
+				$background.run((data) => {
+					__block(data.tag);
+				}, { tag: "second" });
+				return e.string(200, "started");
+			});
+			routerAdd("GET", "/third", (e) => {
+				$background.run((data) => {
+					__block(data.tag);
+				}, { tag: "third" });
+				return e.string(200, "started");
+			});
+			routerAdd("GET", "/try", (e) => {
+				try {
+					$background.run(() => {
+						__unexpected();
+					});
+					return e.string(200, "started");
+				} catch (err) {
+					return e.string(409, err.message);
+				}
+			});
+		`},
+		bindings: map[string]any{
+			"__block": func(tag string) {
+				release := make(chan struct{})
+				entered <- enteredCall{tag: tag, release: release}
+				<-release
+				finished <- tag
+			},
+			"__unexpected": func() { unexpected <- struct{}{} },
+		},
+	})
+
+	start := func(tag string) {
+		t.Helper()
+		rec := serve(t, env.app, "GET", "/"+tag)
+		if rec.Code != 200 {
+			t.Fatalf("Expected 200 starting %s, got %d: %s", tag, rec.Code, rec.Body.String())
+		}
+	}
+	nextEntered := func(tag string) enteredCall {
+		t.Helper()
+		select {
+		case call := <-entered:
+			if call.tag != tag {
+				t.Fatalf("Expected %s to start, got %s", tag, call.tag)
+			}
+			return call
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s to start", tag)
+			return enteredCall{}
+		}
+	}
+	nextFinished := func(tag string) {
+		t.Helper()
+		select {
+		case got := <-finished:
+			if got != tag {
+				t.Fatalf("Expected %s to finish, got %s", tag, got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s to finish", tag)
+		}
+	}
+
+	start("first")
+	first := nextEntered("first")
+
+	start("second")
+	start("third")
+	if got := env.bg.Running(); got != 1 {
+		t.Fatalf("Expected Running() == 1, got %d", got)
+	}
+	if got := env.bg.Waiting(); got != 2 {
+		t.Fatalf("Expected Waiting() == 2, got %d", got)
+	}
+
+	rec := serve(t, env.app, "GET", "/try")
+	if rec.Code != 409 {
+		t.Fatalf("Expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+	expected := "$background.run: 1 background calls are running and 2 are waiting (the limit for this app)"
+	if rec.Body.String() != expected {
+		t.Fatalf("Expected body %q, got %q", expected, rec.Body.String())
+	}
+	if got := env.bg.Running(); got != 1 {
+		t.Fatalf("Expected Running() == 1 after rejection, got %d", got)
+	}
+	if got := env.bg.Waiting(); got != 2 {
+		t.Fatalf("Expected Waiting() == 2 after rejection, got %d", got)
+	}
+
+	close(first.release)
+	nextFinished("first")
+
+	second := nextEntered("second")
+	if got := env.bg.Running(); got != 1 {
+		t.Fatalf("Expected Running() == 1 with second running, got %d", got)
+	}
+	if got := env.bg.Waiting(); got != 1 {
+		t.Fatalf("Expected Waiting() == 1 with third waiting, got %d", got)
+	}
+
+	close(second.release)
+	nextFinished("second")
+
+	third := nextEntered("third")
+	if got := env.bg.Running(); got != 1 {
+		t.Fatalf("Expected Running() == 1 with third running, got %d", got)
+	}
+	if got := env.bg.Waiting(); got != 0 {
+		t.Fatalf("Expected Waiting() == 0 with third running, got %d", got)
+	}
+
+	close(third.release)
+	nextFinished("third")
+	waitIdle(t, env.bg)
+
+	select {
+	case <-unexpected:
+		t.Fatal("rejected queued call ran")
+	default:
+	}
+}
+
+func TestWaitingCallData(t *testing.T) {
+	holdEntered := make(chan chan struct{}, 1)
+	gotData := make(chan map[string]any, 1)
+
+	env := newEnv(t, envOptions{
+		config:   Config{MaxConcurrent: 1, MaxQueued: 1, MaxLifetime: 5 * time.Second},
+		poolSize: 2,
+		hooks: map[string]string{"test.pb.js": `
+			routerAdd("GET", "/first", (e) => {
+				$background.run(() => {
+					__hold();
+				});
+				return e.string(200, "started");
+			});
+			routerAdd("GET", "/second", (e) => {
+				$background.run((data) => {
+					__record(data);
+				}, { job: { id: "wait-1", nested: { count: 9 } }, active: true });
+				return e.string(200, "started");
+			});
+		`},
+		bindings: map[string]any{
+			"__hold": func() {
+				release := make(chan struct{})
+				holdEntered <- release
+				<-release
+			},
+			"__record": func(data map[string]any) { gotData <- data },
+		},
+	})
+
+	rec := serve(t, env.app, "GET", "/first")
+	if rec.Code != 200 {
+		t.Fatalf("Expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var release chan struct{}
+	select {
+	case release = <-holdEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first call to start")
+	}
+
+	rec = serve(t, env.app, "GET", "/second")
+	if rec.Code != 200 {
+		t.Fatalf("Expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := env.bg.Waiting(); got != 1 {
+		t.Fatalf("Expected Waiting() == 1, got %d", got)
+	}
+
+	close(release)
+	var data map[string]any
+	select {
+	case data = <-gotData:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for queued call data")
+	}
+
+	job, ok := data["job"].(map[string]any)
+	if !ok {
+		t.Fatalf("Expected nested job object, got %#v", data)
+	}
+	if job["id"] != "wait-1" {
+		t.Fatalf("Expected job.id wait-1, got %#v", job["id"])
+	}
+	nested, ok := job["nested"].(map[string]any)
+	if !ok {
+		t.Fatalf("Expected nested.nested object, got %#v", job)
+	}
+	if n, ok := numberToInt64(nested["count"]); !ok || n != 9 {
+		t.Fatalf("Expected nested.count 9, got %#v", nested["count"])
+	}
+	if data["active"] != true {
+		t.Fatalf("Expected active true, got %#v", data["active"])
+	}
+	waitIdle(t, env.bg)
+}
+
+func TestGateForWaitingCalls(t *testing.T) {
+	var begins atomic.Int64
+	var dones atomic.Int64
+	holdEntered := make(chan chan struct{}, 1)
+
+	env := newEnv(t, envOptions{
+		config: Config{
+			MaxConcurrent: 1,
+			MaxQueued:     3,
+			MaxLifetime:   200 * time.Millisecond,
+			Gate: func() (func(), error) {
+				begins.Add(1)
+				return func() { dones.Add(1) }, nil
+			},
+		},
+		poolSize: 2,
+		hooks: map[string]string{"test.pb.js": `
+			$background.run(() => { __hold(); });
+			$background.run(() => { /* queued normal */ });
+			$background.run(() => { throw new Error("queued gate test throw"); });
+			$background.run(() => { while (true) {} });
+		`},
+		bindings: map[string]any{
+			"__hold": func() {
+				release := make(chan struct{})
+				holdEntered <- release
+				<-release
+			},
+		},
+	})
+
+	waitFor(t, 3*time.Second, "all calls accepted and queued", func() bool {
+		return begins.Load() == 4 && env.bg.Running() == 1 && env.bg.Waiting() == 3
+	})
+	if got := dones.Load(); got != 0 {
+		t.Fatalf("Expected Gate done not called before calls end, got %d", got)
+	}
+
+	var release chan struct{}
+	select {
+	case release = <-holdEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first call to start")
+	}
+	close(release)
+
+	waitFor(t, 3*time.Second, "all gated queued calls to finish", func() bool {
+		return dones.Load() == 4 && env.bg.Running() == 0 && env.bg.Waiting() == 0
+	})
+	if got := begins.Load(); got != 4 {
+		t.Fatalf("Expected Gate called 4 times, got %d", got)
+	}
+	if got := dones.Load(); got != 4 {
+		t.Fatalf("Expected Gate done 4 times, got %d", got)
+	}
+
+	waitForLog(t, env.logs, "queued gate test throw")
+	waitForLog(t, env.logs, "maximum lifetime")
+}
+
+func TestGateVetoForWaitingCall(t *testing.T) {
+	var gateCalls atomic.Int64
+	var dones atomic.Int64
+	entered := make(chan chan struct{}, 2)
+	unexpected := make(chan struct{}, 1)
+
+	env := newEnv(t, envOptions{
+		config: Config{
+			MaxConcurrent: 1,
+			MaxQueued:     1,
+			MaxLifetime:   5 * time.Second,
+			Gate: func() (func(), error) {
+				if gateCalls.Add(1) == 2 {
+					return nil, errors.New("queue gate says no")
+				}
+				return func() { dones.Add(1) }, nil
+			},
+		},
+		poolSize: 2,
+		hooks: map[string]string{"test.pb.js": `
+			routerAdd("GET", "/hold", (e) => {
+				$background.run(() => {
+					__hold();
+				});
+				return e.string(200, "started");
+			});
+			routerAdd("GET", "/veto", (e) => {
+				try {
+					$background.run(() => {
+						__shouldNotRun();
+					});
+					return e.string(200, "started");
+				} catch (err) {
+					return e.string(409, err.message);
+				}
+			});
+		`},
+		bindings: map[string]any{
+			"__hold": func() {
+				release := make(chan struct{})
+				entered <- release
+				<-release
+			},
+			"__shouldNotRun": func() { unexpected <- struct{}{} },
+		},
+	})
+
+	rec := serve(t, env.app, "GET", "/hold")
+	if rec.Code != 200 {
+		t.Fatalf("Expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var releaseFirst chan struct{}
+	select {
+	case releaseFirst = <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first call to start")
+	}
+
+	rec = serve(t, env.app, "GET", "/veto")
+	if rec.Code != 409 {
+		t.Fatalf("Expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != "queue gate says no" {
+		t.Fatalf("Expected gate error message, got %q", rec.Body.String())
+	}
+	if got := env.bg.Waiting(); got != 0 {
+		t.Fatalf("Expected rejected veto not to change Waiting(), got %d", got)
+	}
+	if got := env.bg.Running(); got != 1 {
+		t.Fatalf("Expected Running() == 1, got %d", got)
+	}
+	if got := dones.Load(); got != 0 {
+		t.Fatalf("Expected Gate done not called for veto, got %d", got)
+	}
+
+	rec = serve(t, env.app, "GET", "/hold")
+	if rec.Code != 200 {
+		t.Fatalf("Expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := env.bg.Waiting(); got != 1 {
+		t.Fatalf("Expected queue still usable, Waiting() == 1, got %d", got)
+	}
+
+	close(releaseFirst)
+	var releaseSecond chan struct{}
+	select {
+	case releaseSecond = <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second call to start")
+	}
+	close(releaseSecond)
+
+	waitIdle(t, env.bg)
+	waitFor(t, 3*time.Second, "gated calls to redeem done", func() bool {
+		return dones.Load() == 2
+	})
+	if got := gateCalls.Load(); got != 3 {
+		t.Fatalf("Expected Gate called 3 times, got %d", got)
+	}
+	select {
+	case <-unexpected:
+		t.Fatal("vetoed call ran")
+	default:
+	}
+}
+
+func TestQueuedLifetimeCountsFromStart(t *testing.T) {
+	secondDone := make(chan struct{}, 1)
+
+	env := newEnv(t, envOptions{
+		config:   Config{MaxConcurrent: 1, MaxQueued: 1, MaxLifetime: 150 * time.Millisecond},
+		poolSize: 2,
+		hooks: map[string]string{"test.pb.js": `
+			$background.run(function firstWaiter() {
+				__hold300();
+			});
+			$background.run(function secondWaiter() {
+				__sleep50();
+				__secondDone();
+			});
+		`},
+		bindings: map[string]any{
+			"__hold300":    func() { time.Sleep(300 * time.Millisecond) },
+			"__sleep50":    func() { time.Sleep(50 * time.Millisecond) },
+			"__secondDone": func() { secondDone <- struct{}{} },
+		},
+	})
+
+	select {
+	case <-secondDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for the queued call to complete")
+	}
+	waitIdle(t, env.bg)
+	if strings.Contains(env.logs.String(), "secondWaiter") {
+		t.Fatalf("Expected queued call lifetime to start when it runs, got logs %q", env.logs.String())
+	}
+}
+
+func TestShutdownDropsWaitingCalls(t *testing.T) {
+	var begins atomic.Int64
+	var dones atomic.Int64
+	firstStarted := make(chan struct{}, 1)
+	unexpected := make(chan string, 2)
+
+	env := newEnv(t, envOptions{
+		config: Config{
+			MaxConcurrent: 1,
+			MaxQueued:     2,
+			MaxLifetime:   5 * time.Second,
+			Gate: func() (func(), error) {
+				begins.Add(1)
+				return func() { dones.Add(1) }, nil
+			},
+		},
+		poolSize: 1,
+		hooks: map[string]string{"test.pb.js": `
+			$background.run(() => {
+				__firstStarted();
+				while (true) {}
+			});
+			$background.run(function droppedSecond() {
+				__queuedRan("second");
+			});
+			$background.run(function droppedThird() {
+				__queuedRan("third");
+			});
+		`},
+		bindings: map[string]any{
+			"__firstStarted": func() { firstStarted <- struct{}{} },
+			"__queuedRan":    func(tag string) { unexpected <- tag },
+		},
+	})
+
+	select {
+	case <-firstStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first call to start")
+	}
+	waitFor(t, 2*time.Second, "two waiting calls", func() bool {
+		return env.bg.Running() == 1 && env.bg.Waiting() == 2 && begins.Load() == 3
+	})
+	if got := dones.Load(); got != 0 {
+		t.Fatalf("Expected no Gate done before shutdown, got %d", got)
+	}
+
+	event := new(core.TerminateEvent)
+	event.App = env.app
+	if err := env.app.OnTerminate().Trigger(event, func(e *core.TerminateEvent) error {
+		return e.Next()
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, 3*time.Second, "waiting calls to be logged as dropped", func() bool {
+		return strings.Count(env.logs.String(), "background call dropped at shutdown before it started") == 2
+	})
+	waitFor(t, 3*time.Second, "all calls ended and queue drained", func() bool {
+		return dones.Load() == 3 && env.bg.Running() == 0 && env.bg.Waiting() == 0
+	})
+
+	logs := env.logs.String()
+	if !strings.Contains(logs, "level=WARN") {
+		t.Fatalf("Expected dropped waiting calls to be logged at warn level, got %q", logs)
+	}
+	if !strings.Contains(logs, "droppedSecond") || !strings.Contains(logs, "droppedThird") {
+		t.Fatalf("Expected dropped waiting call labels in logs, got %q", logs)
+	}
+	if got := strings.Count(logs, "background call dropped at shutdown before it started"); got != 2 {
+		t.Fatalf("Expected two drop log lines, got %d in %q", got, logs)
+	}
+	if got := begins.Load(); got != 3 {
+		t.Fatalf("Expected Gate called 3 times, got %d", got)
+	}
+	if got := dones.Load(); got != 3 {
+		t.Fatalf("Expected Gate done 3 times, got %d", got)
+	}
+	select {
+	case tag := <-unexpected:
+		t.Fatalf("waiting call %s ran after shutdown", tag)
+	default:
+	}
+}
+
+func TestQueueContinuesAfterThrowAndPanic(t *testing.T) {
+	firstEntered := make(chan struct{}, 1)
+	secondEntered := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	lastRan := make(chan struct{}, 1)
+
+	env := newEnv(t, envOptions{
+		config:   Config{MaxConcurrent: 1, MaxQueued: 2, MaxLifetime: 5 * time.Second},
+		poolSize: 1,
+		hooks: map[string]string{"test.pb.js": `
+			$background.run(() => {
+				__waitFirst();
+				throw new Error("queue throw boom");
+			});
+			$background.run(() => {
+				__waitSecond();
+				__goPanic();
+			});
+			$background.run(() => {
+				__lastRan();
+			});
+		`},
+		bindings: map[string]any{
+			"__waitFirst": func() {
+				firstEntered <- struct{}{}
+				<-releaseFirst
+			},
+			"__waitSecond": func() {
+				secondEntered <- struct{}{}
+				<-releaseSecond
+			},
+			"__goPanic": func() { panic("queue test panic") },
+			"__lastRan": func() { lastRan <- struct{}{} },
+		},
+	})
+
+	select {
+	case <-firstEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first call to start")
+	}
+	waitFor(t, 2*time.Second, "two waiting calls", func() bool {
+		return env.bg.Running() == 1 && env.bg.Waiting() == 2
+	})
+
+	close(releaseFirst)
+	select {
+	case <-secondEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second call after throw")
+	}
+	waitFor(t, 2*time.Second, "one waiting call", func() bool {
+		return env.bg.Running() == 1 && env.bg.Waiting() == 1
+	})
+
+	close(releaseSecond)
+	select {
+	case <-lastRan:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for third call after panic")
+	}
+	waitIdle(t, env.bg)
+
+	waitForLog(t, env.logs, "queue throw boom")
+	waitForLog(t, env.logs, "queue test panic")
 }

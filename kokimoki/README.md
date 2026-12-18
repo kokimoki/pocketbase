@@ -31,6 +31,7 @@ its flags). The `background` package only uses PocketBase's public API and
 ```go
 bg := background.New(app, background.Config{
     MaxConcurrent: 4,                // <=0 means 4
+    MaxQueued:     0,                // <=0 means no queue; over the cap throws
     MaxLifetime:   15 * time.Minute, // <=0 means 15 minutes
     Gate:          nil,              // optional host observer/veto
 })
@@ -52,21 +53,38 @@ optional; it must survive `JSON.stringify` in the caller (cycles, functions
 and other non-JSON values throw in the caller), and it is parsed in the
 executor before `fn(data)` is called.
 
-At most `MaxConcurrent` calls run at once. When all slots are busy,
+At most `MaxConcurrent` calls run at once. When all slots are busy, a call
+waits in a bounded in-memory FIFO queue of up to `MaxQueued` accepted calls and
+starts as soon as a slot frees (`$background.run` still returns at once and
+returns nothing). Waiting calls start in acceptance order and hold only their
+compiled program and JSON data string, no runtime. When the queue is full too,
 `$background.run` throws in the caller:
+
+```
+$background.run: <N> background calls are running and <M> are waiting (the limit for this app)
+```
+
+With `MaxQueued` zero or negative there is no queue, and a call over the cap
+throws using the original message:
 
 ```
 $background.run: <N> background calls are already running (the limit for this app)
 ```
 
-There is no queue. A call that runs longer than `MaxLifetime` is interrupted
-and logged. A JS throw, an interrupt, or a Go panic inside the call is
-recovered inside the executor and logged through the app's logger; nothing is
-retried.
+`MaxLifetime` bounds a call's running time from when it starts on a runtime (not
+from when it was accepted). A call that runs longer than `MaxLifetime` is
+interrupted and logged. A JS throw, an interrupt, or a Go panic inside the call
+is recovered inside the executor and logged through the app's logger; nothing is
+retried. `Running()` reports calls on a runtime and `Waiting()` reports calls in
+the queue. The host `Gate` is called when a call is accepted (whether it will
+start or wait), and its `done` is called once when the call ends, including a
+waiting call dropped at shutdown.
 
-Calls are **not durable**: if the app stops, running calls are interrupted and
-never resumed. Save the job before starting the call and reconcile records
-left `running` on a schedule, as in this complete record-pattern example:
+Calls are **not durable**: waiting calls are as non-durable as running ones. If
+the app stops, running calls are interrupted and never resumed, and waiting
+calls are dropped without starting (each logged at warn level with its label).
+Save the job before starting the call and reconcile records left `running` on a
+schedule, as in this complete record-pattern example:
 
 ```js
 // pb_hooks/main.pb.js
@@ -81,7 +99,7 @@ routerAdd("POST", "/jobs", (e) => {
   $app.save(job);
 
   // Start the work; run() returns immediately and the response is sent while
-  // the background call keeps running.
+  // the background call runs or waits in the queue when the app is busy.
   try {
     $background.run((data) => {
       // require() must be called inside the background function.
@@ -91,7 +109,7 @@ routerAdd("POST", "/jobs", (e) => {
       $app.save(record);
     }, { recordId: job.id }); // data arrives as a fresh parsed object
   } catch (err) {
-    // e.g. the concurrency cap is reached or the app is shutting down.
+    // e.g. the queue is full or the app is shutting down.
     job.set("status", "queued");
     $app.save(job);
     return e.json(503, { error: err.message });

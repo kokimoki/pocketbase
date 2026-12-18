@@ -13,8 +13,8 @@ lives at <https://ganigeorgiev.com/pocketbase/pocketbase>, and its documentation
 ## What it adds
 
 - **Background work.** `$background.run(fn, data)` lets a hook start work that keeps running
-  after the hook has answered, with a cap on how many run at once and a maximum lifetime.
-  See [`kokimoki/README.md`](kokimoki/README.md).
+  after the hook has answered, with a cap on how many run at once, a bounded wait queue and a
+  maximum lifetime. See [`kokimoki/README.md`](kokimoki/README.md).
 - **Built-in pages.** A host-supplied `pb_pages` folder serves ETS/EJS/Markdown pages,
   layouts, includes, `.ts` page code and endpoints, middleware, error/404 pages and static
   files on the JSVM hook runtimes, synchronously and without a build step. See

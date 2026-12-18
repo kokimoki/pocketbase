@@ -30,7 +30,7 @@ As a Go library, the module path is PocketBase's, so a project selects this line
 ```
 require github.com/pocketbase/pocketbase v0.40.6
 
-replace github.com/pocketbase/pocketbase => github.com/kokimoki/pocketbase v0.40.6-kokimoki.1
+replace github.com/pocketbase/pocketbase => github.com/kokimoki/pocketbase v0.40.6-kokimoki.2
 ```
 
 ## How this repository is kept

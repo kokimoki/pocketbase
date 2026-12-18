@@ -1124,6 +1124,80 @@ func TestFileFieldInterceptTx(t *testing.T) {
 	checkRecordFiles(t, testApp, record, []string{f3.Name, f4.Name})
 }
 
+func TestFileFieldCreateRecordWithManyFileFields(t *testing.T) {
+	testApp, _ := tests.NewTestApp()
+	defer testApp.Cleanup()
+
+	demo1, err := testApp.FindCollectionByNameOrId("demo1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f1, err := filesystem.NewFileFromBytes([]byte("test"), "new1.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f2, err := filesystem.NewFileFromBytes([]byte("test"), "new2.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f3, err := filesystem.NewFileFromBytes([]byte("test"), "new3.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	record := core.NewRecord(demo1)
+	record.Set("file_one", f1)
+	record.Set("file_many", []any{f2, f3})
+
+	err = testApp.Save(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	checkRecordFiles(t, testApp, record, []string{f1.Name, f2.Name, f3.Name})
+}
+
+func TestFileFieldCreateFailureWithExistingRecordId(t *testing.T) {
+	testApp, _ := tests.NewTestApp()
+	defer testApp.Cleanup()
+
+	demo1, err := testApp.FindCollectionByNameOrId("demo1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	victimFile, err := filesystem.NewFileFromBytes([]byte("victim"), "victim.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	victim := core.NewRecord(demo1)
+	victim.Set("file_one", victimFile)
+	if err := testApp.Save(victim); err != nil {
+		t.Fatal(err)
+	}
+	checkRecordFiles(t, testApp, victim, []string{victimFile.Name})
+
+	attacker := core.NewRecord(demo1)
+	attacker.Id = victim.Id
+	attackerFile, err := filesystem.NewFileFromBytes([]byte("attacker"), victimFile.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attackerFile.Name = victimFile.Name
+	attacker.Set("file_one", attackerFile)
+
+	if err := testApp.Save(attacker); err == nil {
+		t.Fatal("Expected create to fail due to the existing record id")
+	}
+
+	// the failed create must not have touched the existing record files
+	checkRecordFiles(t, testApp, victim, []string{victimFile.Name})
+}
+
 // -------------------------------------------------------------------
 
 func checkRecordFiles(t *testing.T, testApp core.App, record *core.Record, expectedKeys []string) {

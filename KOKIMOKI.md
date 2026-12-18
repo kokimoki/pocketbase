@@ -37,6 +37,10 @@ PocketBase's tree.
 
 At a base tag (`-kokimoki.1`) a branch carries no patches.
 
+## Patches on this branch
+
+- Backport of the upstream v0.43.2/v0.43.3 fix for the security issue related to improper files handling (#8384).
+
 ## Security fixes
 
 Upstream patches its newest minor line. kokimoki's goal is that every line listed above gets
@@ -51,8 +55,8 @@ problem that exists only in this repository's patches through this repository's
 ## Taking a new upstream release
 
 1. Fetch the release tag from upstream.
-2. For a patch release on an existing line, rebase that line's patches onto the new tag. For a
-   new minor line, create `kokimoki/<line>` at the tag and reapply the patches that still apply.
+2. For a patch release on an existing line, merge the tag into that line's branch. For a new
+   minor line, create `kokimoki/<line>` at the tag and reapply the patches that still apply.
 3. Run `go test ./...` and `go vet -structtag=false ./...`; every upstream test passes
    unmodified. The `structtag` check is off because one upstream test fixture tags an
    unexported field on purpose.

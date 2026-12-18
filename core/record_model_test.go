@@ -1121,11 +1121,11 @@ func TestRecordGetUnsavedFiles(t *testing.T) {
 	}{
 		{
 			"",
-			"null",
+			"[]",
 		},
 		{
 			"title",
-			"null",
+			"[]",
 		},
 		{
 			"files",

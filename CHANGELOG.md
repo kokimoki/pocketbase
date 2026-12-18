@@ -1,3 +1,8 @@
+## v0.40.6-kokimoki.2
+
+- Backported the v0.43.2/v0.43.3 fix for the security issue related to improper files handling ([#8384](https://github.com/pocketbase/pocketbase/discussions/8384)).
+
+
 ## v0.40.6
 
 - Replaced the GitHub update command with update from the new host in relation to [#7841](https://github.com/pocketbase/pocketbase/discussions/7841).

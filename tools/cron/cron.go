@@ -193,7 +193,8 @@ func (c *Cron) Start() {
 			c.mux.Unlock()
 			return
 		}
-		c.ticker = time.NewTicker(c.interval)
+		ticker := time.NewTicker(c.interval) // kokimoki: 457
+		c.ticker = ticker                    // kokimoki: 457
 		c.mux.Unlock()
 
 		// run immediately at 00
@@ -205,7 +206,7 @@ func (c *Cron) Start() {
 				select {
 				case <-c.tickerDone:
 					return
-				case t := <-c.ticker.C:
+				case t := <-ticker.C: // kokimoki: 457
 					c.runDue(t)
 				}
 			}

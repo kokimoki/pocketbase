@@ -317,3 +317,42 @@ func TestCronStartStop(t *testing.T) {
 		mu.Unlock()
 	})
 }
+
+func TestCronStartStopRace(t *testing.T) {
+	t.Parallel()
+
+	c := New()
+
+	c.SetInterval(time.Millisecond)
+
+	ran := make(chan struct{}, 1)
+
+	if err := c.Add("test1", "* * * * *", func() {
+		select {
+		case ran <- struct{}{}:
+		default:
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 200; i++ {
+		c.Start()
+
+		deadline := time.Now().Add(time.Second)
+		for !c.HasStarted() {
+			if time.Now().After(deadline) {
+				t.Fatal("Expected the cron ticker to start")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		select {
+		case <-ran:
+		case <-time.After(time.Second):
+			t.Fatal("Expected a tick to run the job")
+		}
+
+		c.Stop()
+	}
+}

@@ -42,6 +42,7 @@ At a base tag (`-kokimoki.1`) a branch carries no patches.
 - `plugins/jsvm`: `jsvm.Config.OnExecutors` lets another Go package run code on the hook
   runtimes, with the same bindings and `OnInit`, also when an app has no hook files. An extension
   point for packages outside this tree. Since `v0.43.1-kokimoki.2`.
+- `tools/cron`: keep `Cron.Start`'s ticker in a local variable so `Cron.Stop` clearing `c.ticker` does not race with reading the ticker channel.
 
 ## Our packages
 

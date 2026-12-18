@@ -1,3 +1,16 @@
+## v0.43.2
+
+- ⚠️ Fixed security issue related to improper files handling ([#8384](https://ganigeorgiev.com/pocketbase/discussions/8384)).
+
+- Changed the default `__pbDBOptimize__` cron twice a day instead of once and execute its `PRAGMA optimize` with `0x1fffe` bitmask to enforce checking all tables for analyze.
+
+- Allowed superuser clients to target hidden fields in the realtime subscription filter.
+
+- Normalized `record.GetUnsavedFiles(fileName)` to always return an initialized slice for more consistent JSVM APIs.
+
+- Bumped `golang.org/x/*` dependencies.
+
+
 ## v0.43.1
 
 - Disallow expand of hidden `relation` fields for non-superusers.

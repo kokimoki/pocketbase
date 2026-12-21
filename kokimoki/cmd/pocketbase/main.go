@@ -17,6 +17,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/osutils"
 	"github.com/dop251/goja"
 	"github.com/kokimoki/pocketbase/kokimoki/background"
+	"github.com/kokimoki/pocketbase/kokimoki/middleware"
 	"github.com/kokimoki/pocketbase/kokimoki/pages"
 )
 
@@ -111,6 +112,14 @@ func main() {
 		"the maximum execution time of a single page request (0 = no timeout)",
 	)
 
+	var middlewareTimeout time.Duration
+	app.RootCmd.PersistentFlags().DurationVar(
+		&middlewareTimeout,
+		"middlewareTimeout",
+		5*time.Minute,
+		"the maximum execution time of a single routerUseBefore function (0 = no timeout)",
+	)
+
 	app.RootCmd.ParseFlags(os.Args[1:])
 
 	// ---------------------------------------------------------------
@@ -133,6 +142,10 @@ func main() {
 		log.Fatal(err)
 	}
 
+	mw := middleware.New(app, middleware.Config{
+		Timeout: middlewareTimeout,
+	})
+
 	// load jsvm (pb_hooks and pb_migrations)
 	jsvm.MustRegister(app, jsvm.Config{
 		MigrationsDir: migrationsDir,
@@ -142,10 +155,12 @@ func main() {
 		OnInit: func(vm *goja.Runtime) {
 			bg.OnInit(vm)
 			pg.OnInit(vm)
+			mw.OnInit(vm)
 		},
 		OnExecutors: func(run func(call func(vm *goja.Runtime) error) error) {
 			bg.OnExecutors(run)
 			pg.OnExecutors(run)
+			mw.OnExecutors(run)
 		},
 	})
 

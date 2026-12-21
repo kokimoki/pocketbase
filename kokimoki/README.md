@@ -12,6 +12,10 @@ It is tagged as `kokimoki/vX.Y.Z` (independent of PocketBase's
 
 - `background`: `$background.run(fn, data)` on every JSVM hook runtime, so a
   hook can start work that outlives the request or hook that started it.
+- `middleware`: `routerUseBefore(...fns)`, global JS request middleware whose
+  functions run on a pooled hook runtime that is released before the request
+  continues, unlike `routerUse` whose `e.next()` holds the runtime for the
+  whole request (including long-lived SSE connections).
 - `pages`: built-in file-based pages from a host-supplied `pb_pages` `fs.FS`
   (ETS/EJS/Markdown templates, layouts, includes, `.ts` page code/endpoints,
   middleware, static files and `+error`/`+404`) on the same hook runtimes.
@@ -21,10 +25,10 @@ It is tagged as `kokimoki/vX.Y.Z` (independent of PocketBase's
 
 When hosted inside kokimoki's platform wrapper, the app composes its own
 `jsvm.Config.OnInit`/`OnExecutors` with ours and supplies `background.Config`
-(including its `Gate`), so concurrency limits, deadlines and logging are
-controlled by the host; the standalone binary uses the package defaults (or
-its flags). The `background` package only uses PocketBase's public API and
-`jsvm.Config.OnExecutors`.
+(including its `Gate`) and `middleware.Config` (including `AroundRun`), so
+concurrency limits, deadlines and logging are controlled by the host; the
+standalone binary uses the package defaults (or its flags). Our packages only
+use PocketBase's public API and `jsvm.Config.OnInit`/`OnExecutors`.
 
 ## `background` package
 
@@ -158,6 +162,93 @@ cronAdd("requeue-jobs", "* * * * *", () => {
   }
 });
 ```
+
+## `middleware` package
+
+```go
+mw := middleware.New(app, middleware.Config{
+    // AroundRun wraps each Before function execution. Optional; when set the
+    // host owns execution deadlines and Timeout is ignored.
+    AroundRun: nil,
+    // Timeout interrupts a Before function when AroundRun is nil (0 = none).
+    // Request-context cancellation also interrupts it.
+    Timeout: 0,
+})
+
+jsvm.MustRegister(app, jsvm.Config{
+    // ... hooks/migrations config ...
+    OnInit:      mw.OnInit,
+    OnExecutors: mw.OnExecutors,
+})
+```
+
+`routerUseBefore(...fns)` is registered at load time like `routerUse`; calling
+it later (for example from a route handler) throws
+`routerUseBefore must be called while hooks load, not from a handler` and binds
+nothing. It accepts JS functions only, not native Go handlers such as
+`$apis.requireAuth()` or `$apis.bodyLimit(...)`: the functions are serialized
+from source and run on pooled runtimes, which native Go middleware cannot be
+(register native Go middleware on the router directly instead).
+
+Like `routerUse`/`routerAdd`, functions are re-evaluated from their source text
+on each runtime, so they cannot close over loader-scope variables; call
+`require` inside the function when needed. Functions must be synchronous:
+`async` functions, `await`, `for await` and top-level generator functions are
+refused at registration with a `TypeError`. A function that returns any Promise,
+thenable, iterator or generator object fails the request with a 500 error
+instead of continuing the chain (a generator declared and used inside a
+synchronous function is fine). A Promise created but not returned is not
+awaited and does not stop the request.
+
+Calling a native Go middleware inline inside a Before function (for example
+`$apis.requireAuth().func(e)` or `$apis.bodyLimit(...).func(e)`) is not
+supported: it calls `e.Next()` inside the Before function, which is detected as
+a violation and fails the request. Check the request state directly instead,
+for example inspect `e.auth` and `throw new UnauthorizedError(...)` or
+`throw new ForbiddenError(...)`; register native Go middleware on the router
+directly when it must stay in the chain.
+
+Each `fn(e)` runs on a pooled hook executor runtime; when it returns the runtime
+is released and only then does Go call `e.Next()`, so a slow or long-lived
+downstream handler (for example `GET /api/realtime`) does not keep a hook
+runtime busy. Several functions run in registration order, and calls follow
+registration order relative to `routerUse` middleware too.
+
+A Before function aborts the request the same ways a handler can: by throwing
+(`throw new ForbiddenError("...")`) or by writing the response itself
+(`return e.json(403, {...})`, `e.redirect(...)`, ...). If the response was
+written, the chain stops and `e.Next()` is not called. Setting only headers
+does not write the response, so a function that only sets headers lets the
+request continue. Calling `e.next()` inside a Before function throws:
+
+```
+routerUseBefore functions must not call e.next(); the request continues after the function returns
+```
+
+It never advances the chain inside the JS call, even if the error is caught
+(the request fails with 500), and after the function returns the middleware
+calls `e.Next()` once (when nothing was written). Values set with
+`e.set("k", v)` are readable by later middleware, Go handlers and `routerAdd`
+handlers with `e.get("k")`. `e.set` accepts plain data only: strings, numbers,
+bools, nil, `time.Time`, arrays and plain objects/maps of those. JS functions,
+Go funcs and other runtime-bound objects (Promises, Proxies, nested objects
+containing functions) are rejected with a 500 error naming the key, including
+in-place mutations of pre-existing containers; values nested beyond the
+verification depth limit are rejected as "too deeply nested to verify". The
+same plain-data rule applies to `e.event.extra` and to records (`*core.Record`
+via `e.auth` or `e.set`, including their custom data, field values and
+`Expand()`).
+
+This plain-data check is best-effort: it covers the event store,
+`e.event.extra`, `e.auth` and records (fields, custom data, expand). Anything
+else an app reaches and mutates (for example `e.app.store()`, which upstream
+hooks can misuse the same way, or `e.requestInfo()`, where mutating the cached
+request info with a function is not checked) is the author's responsibility:
+never hand a function or runtime object to a later handler. The plain-data
+check walks what is in the event store on each Before function, so do not keep
+very large objects there. JS object identity does not survive: each execution
+runs on a pooled runtime and the next handler may run on another runtime, so
+pass plain data, not functions, class instances or shared object references.
 
 ## `pages` package
 

@@ -59,7 +59,18 @@ host-supplied `pb_pages` `fs.FS` (ETS/EJS/Markdown templates, layouts, includes,
 `.ts` page code and endpoints, middleware, error/404 pages and static files) on
 the same hook runtimes, synchronous only and without a build step. It refuses
 async functions, Promises and plugin/TSX features with clear errors and keeps
-all file access inside the host-supplied `fs.FS`.
+all file access inside the host-supplied `fs.FS`. `middleware` adds
+`routerUseBefore(...fns)`: each global Before function runs on a pooled hook
+runtime and the runtime is released before Go calls `e.Next()`, unlike
+`routerUse` whose `e.next()` keeps the runtime busy for the whole request. A
+Before function aborts by throwing or writing the response; calling `e.next()`
+inside it throws a clear error (and fails the request even if caught); async
+functions and generators are refused; `e.set`, `e.event.extra` and records
+(fields, custom data, expand) accept plain data only (runtime-bound JS objects
+and funcs are rejected, best-effort), and values reach later handlers when they
+are Go-representable (JS object identity does not survive). It uses the same
+`OnInit`/`OnExecutors` extension point and supports the host `AroundRun`
+deadline hook or a `Timeout`.
 
 ## Security fixes
 

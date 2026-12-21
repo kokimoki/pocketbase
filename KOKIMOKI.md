@@ -43,6 +43,7 @@ At a base tag (`-kokimoki.1`) a branch carries no patches.
   runtimes, with the same bindings and `OnInit`, also when an app has no hook files. An extension
   point for packages outside this tree. Since `v0.43.1-kokimoki.2`.
 - `tools/cron`: keep `Cron.Start`'s ticker in a local variable so `Cron.Stop` clearing `c.ticker` does not race with reading the ticker channel.
+- `plugins/jsvm` (#497): the hook runtime pool can grow from `HooksPoolSize` up to `HooksPoolMaxSize` reusable runtimes and lazily drops idle extras after `HooksPoolIdleTimeout` (default 60 s); the default configuration is unchanged. With pool size 1 and 8 parallel callers each requiring a ~20 KB module, `BenchmarkPoolConcurrentRequire` improves from 18473 ns/op, 18137 B/op, 30 allocs/op (max=0) to 3296 ns/op, 1411 B/op, 17 allocs/op (max=8).
 
 ## Our packages
 

@@ -99,6 +99,25 @@ type Config struct {
 	// instead it will create a new goja.Runtime on every fired goroutine.
 	HooksPoolSize int
 
+	// kokimoki: 497
+	// HooksPoolMaxSize specifies the maximum number of goja.Runtime instances
+	// the hooks executors pool may hold when concurrent calls need more than
+	// HooksPoolSize runtimes.
+	//
+	// Values less than or equal to HooksPoolSize (including the default 0)
+	// keep the fixed-size pool behaviour and create a one-off runtime when all
+	// pooled runtimes are busy.
+	HooksPoolMaxSize int
+
+	// kokimoki: 497
+	// HooksPoolIdleTimeout specifies how long an extra pool runtime (one beyond
+	// HooksPoolSize) may stay unused before it is dropped from the pool.
+	//
+	// Zero or negative value defaults to 60 seconds when HooksPoolMaxSize is
+	// greater than HooksPoolSize. The first HooksPoolSize runtimes are never
+	// dropped.
+	HooksPoolIdleTimeout time.Duration
+
 	// MigrationsDir specifies the JS migrations directory.
 	//
 	// If not set it fallbacks to a relative "pb_data/../pb_migrations" directory.
@@ -343,7 +362,8 @@ func (p *plugin) registerHooks() error {
 	}
 
 	// initiliaze the executor vms
-	executors := newPool(p.config.HooksPoolSize, func() *goja.Runtime {
+	// kokimoki: 497
+	executors := newPoolConfig(p.config.HooksPoolSize, p.config.HooksPoolMaxSize, p.config.HooksPoolIdleTimeout, func() *goja.Runtime {
 		executor := goja.New()
 		sharedBinds(executor)
 		return executor

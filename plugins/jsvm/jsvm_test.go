@@ -165,6 +165,105 @@ func TestOnExecutorsConcurrency(t *testing.T) {
 	}
 }
 
+func TestOnExecutorsElasticPool(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		hooks map[string]string
+	}{
+		{"with hook file", map[string]string{"test.pb.js": `// test`}},
+		{"without hook files", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			testApp, err := tests.NewTestApp()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer testApp.Cleanup()
+
+			config := newTestJSVMConfig(t, tc.hooks)
+			config.HooksPoolSize = 1
+			config.HooksPoolMaxSize = 4
+
+			var mu sync.Mutex
+			created := 0
+			config.OnInit = func(vm *goja.Runtime) {
+				mu.Lock()
+				created++
+				mu.Unlock()
+			}
+
+			var run func(call func(vm *goja.Runtime) error) error
+			config.OnExecutors = func(r func(call func(vm *goja.Runtime) error) error) {
+				run = r
+			}
+
+			if err := Register(testApp, config); err != nil {
+				t.Fatal(err)
+			}
+
+			createdCount := func() int {
+				mu.Lock()
+				defer mu.Unlock()
+				return created
+			}
+
+			// OnInit also runs for the loader runtime.
+			if got := createdCount(); got != 2 {
+				t.Fatalf("Expected 1 prewarmed executor runtime + loader, got %d", got)
+			}
+
+			runBurst := func(n int) {
+				entered := make(chan *goja.Runtime, n)
+				release := make(chan struct{})
+				errs := make(chan error, n)
+
+				var wg sync.WaitGroup
+				for i := 0; i < n; i++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+
+						err := run(func(vm *goja.Runtime) error {
+							entered <- vm
+							<-release
+							return nil
+						})
+						if err != nil {
+							errs <- err
+						}
+					}()
+				}
+
+				for i := 0; i < n; i++ {
+					<-entered
+				}
+
+				close(release)
+				wg.Wait()
+				close(errs)
+
+				for err := range errs {
+					t.Fatal(err)
+				}
+			}
+
+			runBurst(4)
+			if got := createdCount(); got != 5 {
+				t.Fatalf("Expected the pool to grow to 4 executor runtimes + loader, got %d", got)
+			}
+
+			runBurst(4)
+			if got := createdCount(); got != 5 {
+				t.Fatalf("Expected the grown runtimes to be reused (4 executors + loader), got %d", got)
+			}
+		})
+	}
+}
+
 func TestOnExecutorsRuntimeReuse(t *testing.T) {
 	t.Parallel()
 

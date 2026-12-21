@@ -22,6 +22,10 @@ type vmsPool struct {
 	maxSize     int           // kokimoki: 497
 	idleTimeout time.Duration // kokimoki: 497
 	now         func() time.Time
+	growing     int         // kokimoki: 497
+	timer       *time.Timer // kokimoki: 497
+	timerAt     time.Time   // kokimoki: 497
+	timerGen    uint64      // kokimoki: 497
 }
 
 // newPool creates a new pool with pre-warmed vms generated from the specified factory.
@@ -90,6 +94,13 @@ func (p *vmsPool) run(call func(vm *goja.Runtime) error) error {
 	}
 	item.mux.Unlock()
 
+	// kokimoki: 497
+	if p.maxSize > p.baseSize {
+		p.mux.Lock()
+		p.ensureTimerLocked()
+		p.mux.Unlock()
+	}
+
 	return execErr
 }
 
@@ -135,14 +146,11 @@ func (p *vmsPool) acquire() (*poolItem, bool) {
 }
 
 // kokimoki: 497
-// acquireOrGrow prunes expired extras, rechecks for a free item and grows the
-// pool if it is below maxSize.
+// acquireOrGrow reuses any free item (including an expired extra) and otherwise
+// grows the pool if it is below maxSize. The runtime is built outside the pool
+// write lock through a reserved slot.
 func (p *vmsPool) acquireOrGrow() *poolItem {
 	p.mux.Lock()
-	defer p.mux.Unlock()
-
-	p.pruneLocked()
-
 	for _, item := range p.items {
 		item.mux.Lock()
 		if item.busy {
@@ -151,17 +159,38 @@ func (p *vmsPool) acquireOrGrow() *poolItem {
 		}
 		item.busy = true
 		item.mux.Unlock()
+		p.mux.Unlock()
 		return item
 	}
 
-	if len(p.items) >= p.maxSize {
+	if len(p.items)+p.growing >= p.maxSize {
+		p.mux.Unlock()
 		return nil
 	}
 
+	p.growing++
+	p.mux.Unlock()
+
+	published := false
+	defer func() {
+		if !published {
+			p.mux.Lock()
+			p.growing--
+			p.mux.Unlock()
+		}
+	}()
+
 	vm := p.factory()
-	item := &poolItem{vm: vm, busy: true, lastUsed: p.now()}
-	p.items = append(p.items, item)
-	return item
+	newItem := &poolItem{vm: vm, busy: true, lastUsed: p.now()}
+
+	p.mux.Lock()
+	p.items = append(p.items, newItem)
+	p.growing--
+	published = true
+	p.scheduleTimerLocked()
+	p.mux.Unlock()
+
+	return newItem
 }
 
 // kokimoki: 497
@@ -171,6 +200,7 @@ func (p *vmsPool) prune() {
 	defer p.mux.Unlock()
 
 	p.pruneLocked()
+	p.scheduleTimerLocked()
 }
 
 // kokimoki: 497
@@ -197,4 +227,111 @@ func (p *vmsPool) pruneLocked() {
 		p.items[i] = nil
 	}
 	p.items = kept
+}
+
+// kokimoki: 497
+// stats returns the live number of pooled runtimes and how many are busy.
+func (p *vmsPool) stats() (size, busy int) {
+	p.mux.RLock()
+	defer p.mux.RUnlock()
+
+	size = len(p.items)
+	for _, item := range p.items {
+		item.mux.Lock()
+		if item.busy {
+			busy++
+		}
+		item.mux.Unlock()
+	}
+	return size, busy
+}
+
+// kokimoki: 497
+// ensureTimerLocked arms the idle timer if it is not already armed.
+// It must be called with the pool write lock held.
+func (p *vmsPool) ensureTimerLocked() {
+	if p.maxSize <= p.baseSize || p.idleTimeout <= 0 || p.timer != nil {
+		return
+	}
+	p.scheduleTimerLocked()
+}
+
+// kokimoki: 497
+// scheduleTimerLocked stops any existing timer and arms a single timer for the
+// moment the oldest idle extra would expire. It must be called with the pool
+// write lock held.
+func (p *vmsPool) scheduleTimerLocked() {
+	if p.maxSize <= p.baseSize || p.idleTimeout <= 0 {
+		return
+	}
+
+	now := p.now()
+	var earliest time.Time
+	found := false
+	for i := p.baseSize; i < len(p.items); i++ {
+		item := p.items[i]
+		item.mux.Lock()
+		busy := item.busy
+		lastUsed := item.lastUsed
+		item.mux.Unlock()
+		if busy {
+			continue
+		}
+		expires := lastUsed.Add(p.idleTimeout)
+		if !found || expires.Before(earliest) {
+			earliest = expires
+			found = true
+		}
+	}
+
+	if !found {
+		p.stopTimerLocked()
+		return
+	}
+
+	if p.timer != nil && !p.timerAt.After(earliest) {
+		return
+	}
+
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+	p.timerGen++
+	gen := p.timerGen
+	p.timerAt = earliest
+	delay := earliest.Sub(now)
+	if delay < 0 {
+		delay = 0
+	}
+	p.timer = time.AfterFunc(delay, func() {
+		p.onTimer(gen)
+	})
+}
+
+// kokimoki: 497
+// stopTimerLocked cancels the idle timer if any. It must be called with the
+// pool write lock held.
+func (p *vmsPool) stopTimerLocked() {
+	p.timerGen++
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+	p.timerAt = time.Time{}
+}
+
+// kokimoki: 497
+// onTimer prunes expired idle extras and re-arms only if extras remain.
+func (p *vmsPool) onTimer(gen uint64) {
+	p.mux.Lock()
+	defer p.mux.Unlock()
+
+	if gen != p.timerGen || p.timer == nil {
+		return
+	}
+	p.timer = nil
+	p.timerAt = time.Time{}
+	p.pruneLocked()
+	p.scheduleTimerLocked()
 }

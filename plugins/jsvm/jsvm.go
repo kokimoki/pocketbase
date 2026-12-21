@@ -74,6 +74,12 @@ type Config struct {
 	// to the pool. The runtime must not be used after call returns.
 	OnExecutors func(run func(call func(vm *goja.Runtime) error) error)
 
+	// kokimoki: 497
+	// OnPoolStats is an optional function that will be called once the hooks
+	// executors pool is created. The provided get function returns the current
+	// number of pooled runtimes and how many of them are busy.
+	OnPoolStats func(get func() (size, busy int))
+
 	// HooksWatch enables auto app restarts when a JS app hook file changes.
 	//
 	// Note that currently the application cannot be automatically restarted on Windows
@@ -315,7 +321,7 @@ func (p *plugin) registerHooks() error {
 		}
 	}
 
-	if len(files) == 0 && p.config.OnExecutors == nil {
+	if len(files) == 0 && p.config.OnExecutors == nil && p.config.OnPoolStats == nil {
 		// no need to register the vms since there are no entrypoint files anyway
 		return nil
 	}
@@ -375,6 +381,11 @@ func (p *plugin) registerHooks() error {
 	hooksBinds(p.app, loader, executors)
 	cronBinds(p.app, loader, executors)
 	routerBinds(p.app, loader, executors)
+
+	// kokimoki: 497
+	if p.config.OnPoolStats != nil {
+		p.config.OnPoolStats(executors.stats)
+	}
 
 	// kokimoki: 246
 	if p.config.OnExecutors != nil {

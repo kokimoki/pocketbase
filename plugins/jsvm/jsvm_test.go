@@ -264,6 +264,91 @@ func TestOnExecutorsElasticPool(t *testing.T) {
 	}
 }
 
+func TestOnPoolStats(t *testing.T) {
+	t.Parallel()
+
+	testApp, err := tests.NewTestApp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testApp.Cleanup()
+
+	config := newTestJSVMConfig(t, nil)
+	config.HooksPoolSize = 1
+	config.HooksPoolMaxSize = 3
+
+	var calls int
+	var get func() (size, busy int)
+	config.OnPoolStats = func(g func() (size, busy int)) {
+		calls++
+		get = g
+	}
+
+	var run func(call func(vm *goja.Runtime) error) error
+	config.OnExecutors = func(r func(call func(vm *goja.Runtime) error) error) {
+		run = r
+	}
+
+	if err := Register(testApp, config); err != nil {
+		t.Fatal(err)
+	}
+
+	if calls != 1 {
+		t.Fatalf("Expected OnPoolStats to be called once, got %d", calls)
+	}
+	if get == nil || run == nil {
+		t.Fatal("Expected both stat getter and executor run func to be non-nil")
+	}
+
+	if size, busy := get(); size != 1 || busy != 0 {
+		t.Fatalf("Expected initial pool stats (1, 0), got (%d, %d)", size, busy)
+	}
+
+	entered := make(chan struct{}, 3)
+	release := make(chan struct{})
+	errs := make(chan error, 3)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := run(func(vm *goja.Runtime) error {
+				entered <- struct{}{}
+				<-release
+				return nil
+			})
+			if err != nil {
+				errs <- err
+			}
+		}()
+	}
+
+	for i := 0; i < 3; i++ {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("Timed out waiting for executor callbacks")
+		}
+	}
+	if size, busy := get(); size != 3 || busy != 3 {
+		close(release)
+		t.Fatalf("Expected pool stats (3, 3) during burst, got (%d, %d)", size, busy)
+	}
+
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	if size, busy := get(); size != 3 || busy != 0 {
+		t.Fatalf("Expected pool stats (3, 0) after burst, got (%d, %d)", size, busy)
+	}
+}
+
 func TestOnExecutorsRuntimeReuse(t *testing.T) {
 	t.Parallel()
 

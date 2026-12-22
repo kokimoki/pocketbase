@@ -1258,3 +1258,78 @@ func TestRealtimeRecordResolve(t *testing.T) {
 		})
 	}
 }
+
+func TestRealtimeBroadcastSkipsUnrelatedIdleClients(t *testing.T) {
+	testApp, _ := tests.NewTestApp()
+	defer testApp.Cleanup()
+
+	// init realtime handlers
+	_, err := apis.NewRouter(testApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	idleCollection := core.NewBaseCollection("rt_idle_collection")
+	idleCollection.Fields.Add(&core.TextField{Name: "title"})
+	idleCollection.ListRule = types.Pointer("")
+	idleCollection.ViewRule = types.Pointer("")
+	if err := testApp.Save(idleCollection); err != nil {
+		t.Fatal(err)
+	}
+
+	broadcastCollection := core.NewBaseCollection("rt_broadcast_collection")
+	broadcastCollection.Fields.Add(&core.TextField{Name: "title"})
+	broadcastCollection.ListRule = types.Pointer("")
+	broadcastCollection.ViewRule = types.Pointer("")
+	if err := testApp.Save(broadcastCollection); err != nil {
+		t.Fatal(err)
+	}
+
+	// register 300 unrelated idle clients (more than one chunk of 150)
+	for i := 0; i < 300; i++ {
+		client := subscriptions.NewDefaultClient()
+		client.Subscribe(idleCollection.Name + "/*")
+		testApp.SubscriptionsBroker().Register(client)
+	}
+
+	idleClient := subscriptions.NewDefaultClient()
+	idleClient.Subscribe(idleCollection.Name + "/*")
+	testApp.SubscriptionsBroker().Register(idleClient)
+
+	receivingClient := subscriptions.NewDefaultClient()
+	receivingClient.Subscribe(broadcastCollection.Name + "/*")
+	testApp.SubscriptionsBroker().Register(receivingClient)
+
+	record := core.NewRecord(broadcastCollection)
+	record.Set("title", "hello")
+	if err := testApp.Save(record); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case msg, ok := <-receivingClient.Channel():
+		if !ok {
+			t.Fatal("receiving client channel was closed")
+		}
+		var data struct {
+			Action string `json:"action"`
+		}
+		if err := json.Unmarshal(msg.Data, &data); err != nil {
+			t.Fatal(err)
+		}
+		if data.Action != "create" {
+			t.Fatalf("Expected create action, got %q", data.Action)
+		}
+		if msg.Name != broadcastCollection.Name+"/*" {
+			t.Fatalf("Expected subscription %q, got %q", broadcastCollection.Name+"/*", msg.Name)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Timed out waiting for broadcast message")
+	}
+
+	select {
+	case msg := <-idleClient.Channel():
+		t.Fatalf("Expected no message for unrelated client, got %+v", msg)
+	case <-time.After(100 * time.Millisecond):
+	}
+}

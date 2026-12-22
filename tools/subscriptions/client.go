@@ -148,6 +148,34 @@ func (c *DefaultClient) Subscriptions(prefixes ...string) map[string]Subscriptio
 	return result
 }
 
+// HasSubscriptionPrefix reports whether any of the client's subscriptions
+// matches at least one of the provided prefixes using the same rule as Subscriptions.
+//
+// kokimoki: 518
+func (c *DefaultClient) HasSubscriptionPrefix(prefixes ...string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if len(c.subscriptions) == 0 {
+		return false
+	}
+
+	if len(prefixes) == 0 {
+		return true
+	}
+
+	for s := range c.subscriptions {
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(s, prefix) ||
+				(strings.HasSuffix(prefix, "?") && s == prefix[:len(prefix)-1]) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // Subscribe implements the [Client.Subscribe] interface method.
 //
 // Empty subscriptions (aka. "") are ignored.

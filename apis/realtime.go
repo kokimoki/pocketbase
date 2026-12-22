@@ -613,6 +613,12 @@ func realtimeBroadcastRecord(app core.App, action string, record *core.Record, d
 		(collection.Id + "?"):   collection.ListRule,
 	}
 
+	// kokimoki: 518
+	subscriptionPrefixes := make([]string, 0, len(subscriptionRuleMap))
+	for prefix := range subscriptionRuleMap {
+		subscriptionPrefixes = append(subscriptionPrefixes, prefix)
+	}
+
 	dryCacheKey := getDryCacheKey(action, record)
 
 	group := new(errgroup.Group)
@@ -627,6 +633,12 @@ func realtimeBroadcastRecord(app core.App, action string, record *core.Record, d
 			var clientAuth *core.Record
 
 			for _, client := range chunk {
+				// kokimoki: 518
+				if fastClient, ok := client.(interface{ HasSubscriptionPrefix(...string) bool }); ok &&
+					!fastClient.HasSubscriptionPrefix(subscriptionPrefixes...) {
+					continue
+				}
+
 				// note: not executed concurrently to avoid races and to ensure
 				// that the access checks are applied for the current record db state
 				for prefix, rule := range subscriptionRuleMap {
@@ -757,6 +769,8 @@ func realtimeBroadcastRecord(app core.App, action string, record *core.Record, d
 							}
 							client.Set(dryCacheKey, messages)
 						} else {
+							// kokimoki: 518
+							client := client
 							routine.FireAndForget(func() {
 								client.Send(msg)
 							})

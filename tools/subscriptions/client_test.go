@@ -249,3 +249,121 @@ func TestSend(t *testing.T) {
 		}
 	}
 }
+
+func TestHasSubscriptionPrefixEquivalence(t *testing.T) {
+	topics := []string{
+		"collectionA",
+		"collectionA?options={\"query\":{\"a\":\"1\"}}",
+		"collectionA/*",
+		"collectionA/*?options={\"query\":{\"expand\":\"rel\"}}",
+		"collectionA/rec1",
+		"collectionA/rec1?options={\"query\":{\"fields\":\"id\"}}",
+		"collectionAB",
+		"collectionAB/*",
+		"collectionAB/rec1",
+		"id1",
+		"id1?options={}",
+		"a?b",
+		"collectionA?",
+		"collection",
+	}
+
+	prefixes := []string{
+		"",
+		"?",
+		"collectionA?",
+		"collectionA/*?",
+		"collectionA/rec1?",
+		"collectionA/rec1",
+		"collectionA?options={\"query\":{\"a\":\"1\"}}",
+		"collectionA?x",
+		"collectionA/rec1?x",
+		"collectionAB?",
+		"collectionAB/*?",
+		"collectionAB/rec1?",
+		"id1?",
+		"id2?",
+		"a?",
+		"a?b?",
+		"collection",
+		"collection?",
+		"collectionA/*?options={\"query\":{\"expand\":\"rel\"}}",
+	}
+
+	prefixSets := [][]string{
+		nil,
+		{"collectionA?"},
+		{"collectionA?", "collectionA/*?", "collectionA/rec1?"},
+		{"collectionB?", "collectionAB/*?"},
+		{"collectionA/rec1?", "id1?"},
+		prefixes,
+	}
+
+	// empty client
+	empty := subscriptions.NewDefaultClient()
+	for _, set := range prefixSets {
+		if empty.HasSubscriptionPrefix(set...) != (len(empty.Subscriptions(set...)) > 0) {
+			t.Fatalf("empty client mismatch for prefixes %q", set)
+		}
+		if empty.HasSubscriptionPrefix(set...) {
+			t.Fatalf("empty client must not match prefixes %q", set)
+		}
+	}
+
+	// single-topic clients
+	for _, topic := range topics {
+		c := subscriptions.NewDefaultClient()
+		c.Subscribe(topic)
+
+		for _, prefix := range prefixes {
+			want := len(c.Subscriptions(prefix)) > 0
+			got := c.HasSubscriptionPrefix(prefix)
+			if got != want {
+				t.Fatalf("topic %q prefix %q: HasSubscriptionPrefix=%v, Subscriptions=%v", topic, prefix, got, want)
+			}
+		}
+
+		for _, set := range prefixSets {
+			want := len(c.Subscriptions(set...)) > 0
+			got := c.HasSubscriptionPrefix(set...)
+			if got != want {
+				t.Fatalf("topic %q prefixes %q: HasSubscriptionPrefix=%v, Subscriptions=%v", topic, set, got, want)
+			}
+		}
+	}
+
+	// clients with multiple topics at once
+	c := subscriptions.NewDefaultClient()
+	c.Subscribe(topics...)
+	for _, prefix := range prefixes {
+		want := len(c.Subscriptions(prefix)) > 0
+		got := c.HasSubscriptionPrefix(prefix)
+		if got != want {
+			t.Fatalf("multi topic prefix %q: HasSubscriptionPrefix=%v, Subscriptions=%v", prefix, got, want)
+		}
+	}
+	for _, set := range prefixSets {
+		want := len(c.Subscriptions(set...)) > 0
+		got := c.HasSubscriptionPrefix(set...)
+		if got != want {
+			t.Fatalf("multi topic prefixes %q: HasSubscriptionPrefix=%v, Subscriptions=%v", set, got, want)
+		}
+	}
+}
+
+func TestHasSubscriptionPrefixDoesNotAllocate(t *testing.T) {
+	c := subscriptions.NewDefaultClient()
+	c.Subscribe("collectionA/*", "collectionA/rec1?options={}")
+
+	allocs := testing.AllocsPerRun(100, func() {
+		if !c.HasSubscriptionPrefix("collectionB?", "collectionA/rec1?") {
+			t.Fatal("expected match")
+		}
+		if c.HasSubscriptionPrefix("collectionB?", "collectionAB/*?") {
+			t.Fatal("expected no match")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocations, got %v", allocs)
+	}
+}
